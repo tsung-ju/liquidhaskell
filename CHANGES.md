@@ -2,6 +2,10 @@
 
 ## Next
 
+- Respect binder scope when comparing quantified refinement types, substituting
+  predicate arguments, and rebuilding constrained data constructors.
+- Substitute type variables inside compound kinds and handle character type
+  literals when converting GHC types to refinement types.
 - Reject refinements on the return type of data constructors given in
   `data ... where` declarations unless `--allow-unsafe-constructors` is set, as
   is already done for constructor signatures

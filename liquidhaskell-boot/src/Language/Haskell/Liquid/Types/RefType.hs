@@ -331,23 +331,21 @@ instance FreeVar BTyCon BTyVar where
 -- MOVE TO TYPES
 instance (Eq c, Eq tv, Hashable tv, PPrint tv, TyConable c, PPrint c)
       => Eq (RType c tv NoReft) where
-  (==) = eqRSort M.empty
+  (==) = eqRSort []
 
-eqRSort :: (Eq a, Eq k, Hashable k, TyConable a, PPrint a, PPrint k)
-        => M.HashMap k k -> RType a k NoReft -> RType a k NoReft -> Bool
+-- Paired scope positions distinguish a bound variable from a free one with
+-- the same identity on the other side. An extra unused forall is allowed.
+eqRSort :: (Eq a, Eq k) => [(Maybe k, Maybe k)] -> RType a k NoReft -> RType a k NoReft -> Bool
 eqRSort m (RAllP _ t) (RAllP _ t')
   = eqRSort m t t'
 eqRSort m (RAllP _ t) t'
   = eqRSort m t t'
 eqRSort m (RAllT a t _) (RAllT a' t' _)
-  | a == a'
-  = eqRSort m t t'
-  | otherwise
-  = eqRSort (M.insert (ty_var_value a') (ty_var_value a) m) t t'
-eqRSort m (RAllT _ t _) t'
-  = eqRSort m t t'
-eqRSort m t (RAllT _ t' _)
-  = eqRSort m t t'
+  = eqRSort ((Just (ty_var_value a), Just (ty_var_value a')) : m) t t'
+eqRSort m (RAllT a t _) t'
+  = eqRSort ((Just (ty_var_value a), Nothing) : m) t t'
+eqRSort m t (RAllT a t' _)
+  = eqRSort ((Nothing, Just (ty_var_value a)) : m) t t'
 eqRSort m (RFun _ _ t1 t2 _) (RFun _ _ t1' t2' _)
   = eqRSort m t1 t1' && eqRSort m t2 t2'
 eqRSort m (RAppTy t1 t2 _) (RAppTy t1' t2' _)
@@ -355,7 +353,9 @@ eqRSort m (RAppTy t1 t2 _) (RAppTy t1' t2' _)
 eqRSort m (RApp c ts _ _) (RApp c' ts' _ _)
   = c == c' && length ts == length ts' && and (zipWith (eqRSort m) ts ts')
 eqRSort m (RVar a _) (RVar a' _)
-  = a == M.lookupDefault a' a' m
+  = case (L.findIndex ((== Just a) . fst) m, L.findIndex ((== Just a') . snd) m) of
+      (Nothing, Nothing) -> a == a'
+      (l, r)             -> l == r
 eqRSort _ (RHole _) _
   = True
 eqRSort _ _         (RHole _)
@@ -432,14 +432,12 @@ kindToRType_ :: (Type -> z) -> Type -> z
 kindToRType_ ofType'       = ofType' . go
   where
     go t
-     | t == typeSymbolKind = stringTy
-     | t == naturalTy      = intTy
-     | otherwise           = t
+     | Ghc.eqType t typeSymbolKind = stringTy
+     | Ghc.eqType t naturalTy      = intTy
+     | otherwise                   = t
 
 isValKind :: Kind -> Bool
-isValKind x0 =
-    let x = expandTypeSynonyms x0
-     in x == naturalTy || x == typeSymbolKind
+isValKind k = Ghc.eqType k naturalTy || Ghc.eqType k typeSymbolKind
 
 bTyVar :: LocSymbol -> BTyVar
 bTyVar      = BTV
@@ -1142,8 +1140,8 @@ subts :: (SubsTy tv ty c) => [(tv, ty)] -> c -> c
 subts = flip (foldr subt)
 
 instance SubsTy RTyVar (RType RTyCon RTyVar NoReft) RTyVar where
-  subt (RTV x, t) (RTV z) | isTyVar z, tyVarKind z == TyVarTy x
-    = RTV (setVarType z $ toType False t)
+  subt (RTV x, t) (RTV z) | isTyVar z, x `Ghc.elemVarSet` Ghc.tyCoVarsOfType (tyVarKind z)
+    = RTV (setVarType z (Ghc.substTyWith [x] [toType False t] (tyVarKind z)))
   subt _ v
     = v
 
@@ -1325,6 +1323,7 @@ ofType_ tx = go . expandTypeSynonyms
 
 ofLitType :: (IsReft r) => (TyCon -> [RType c tv r] -> [p] -> r -> RType c tv r) -> TyLit -> RType c tv r
 ofLitType rF (NumTyLit _)  = rF intTyCon [] [] trueReft
+ofLitType rF (CharTyLit _) = rF charTyCon [] [] trueReft
 ofLitType rF t@(StrTyLit _)
   | t == holeLit           = RHole trueReft
   | otherwise              = rF listTyCon [rF charTyCon [] [] trueReft] [] trueReft

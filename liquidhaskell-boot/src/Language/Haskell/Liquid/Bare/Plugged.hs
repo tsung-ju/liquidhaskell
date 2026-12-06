@@ -110,7 +110,10 @@ makePluggedDataCon allowTC embs tyi ldcp
     isClassDc         = Ghc.isClassTyCon (Ghc.dataConTyCon dc)
     -- For class dictionary constructors, the dictionary arguments correspond to
     -- constructor fields and are included in `dts`, and not in `constrs`.
-    constrs           = if allowTC && isClassDc then [] else dcpTyConstrs dcp
+    -- The constraints originate in GHC's dataConTheta. Put them under the
+    -- same binders as the fields and result of the rebuilt constructor.
+    constrs           = if allowTC && isClassDc then [] else map (subts su) (dcpTyConstrs dcp)
+    su                = zip (map rTyVar das) dcVars
 
     dcArgs            = reverse $ filter (not . (if allowTC then isEmbeddedClass else isClassType) . snd) (dcpTyArgs dcp)
     dcVars            = if isGADT

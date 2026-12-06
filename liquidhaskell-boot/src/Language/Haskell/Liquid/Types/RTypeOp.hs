@@ -272,22 +272,12 @@ instance ( IsReft r
         S.unions $ (F.syms r `S.difference` bs) : tss
 
   substr ns0 su0 (RProp ss0 t0) =
-      let ((bs', ns', su'), ts) = substInArgs ss0 ns0 su0
-          ss' = zip bs' ts
+      let ((ns', su'), ss') = List.mapAccumL bind (ns0, su0) ss0
       in RProp ss' (F.substr ns' su' t0)
     where
-      substInArgs ss1 ns1 su1 =
-        List.mapAccumR
-          (\(bs, ns, su) (x, t) ->
-             let (ns', x') = F.freshInNS x ns
-                 su' = F.extendSubstWithVar su x x'
-              in
-                 ( (x' : bs, ns', su')
-                 , F.substr ns su t
-                 )
-          )
-          ([], ns1, su1)
-          ss1
+      bind (ns, su) (x, t) =
+        let (ns', x') = F.freshInNS x ns
+        in ((ns', F.extendSubstWithVar su x x'), (x', F.substr ns su t))
 
 
 instance ( F.Subable r
@@ -311,10 +301,11 @@ instance ( F.Subable r
       go (RVar _ r) = F.syms r
       go (RFun x _ t1 t2 r)  =
         -- x scopes over t1, t2, and r
-        deletev r (S.delete x $ F.syms t1 `S.union` F.syms t2)
-        `S.union` F.syms r
+        S.delete x (deletev r (F.syms t1 `S.union` F.syms t2) `S.union` F.syms r)
       go (RAllT α t r)       =
-        let kindSyms = maybe S.empty (F.syms . snd) (rTVarToBind α)
+        let kindSyms = case ty_var_info α of
+              RTVInfo{rtv_kind = k} -> F.syms k
+              RTVNoInfo{}           -> S.empty
             deleteα = maybe id (S.delete . fst) (rTVarToBind α)
          in
             deletev r (kindSyms `S.union` deleteα (F.syms t))
@@ -325,7 +316,9 @@ instance ( F.Subable r
           symsPVar p =
             let (bs, tss) =
                   List.mapAccumL
-                    (\bs0 (tb, b, _) -> (S.insert b bs0, F.syms tb `S.difference` bs0))
+                    (\bs0 (tb, b, e) ->
+                      let bs' = S.insert b bs0
+                      in (bs', (F.syms tb `S.difference` bs0) `S.union` (F.syms e `S.difference` bs')))
                     S.empty
                     (pargs p)
              in
@@ -398,11 +391,13 @@ instance ( F.Subable r
          in RAllT α' (go s'' su'' t) r'
         where
           αScope s0 su0 rtv@(RTVar _tv (RTVNoInfo _)) = (s0, su0, rtv)
-          αScope s0 su0 (RTVar tv (RTVInfo b k v pol)) =
+          αScope s0 su0 (RTVar tv (RTVInfo b k False pol)) =
+            (s0, su0, RTVar tv (RTVInfo b (F.substr s0 su0 k) False pol))
+          αScope s0 su0 (RTVar tv (RTVInfo b k True pol)) =
             let (s1, b') = F.freshInNS b s0
                 su1 = F.extendSubstWithVar su0 b b'
                 k' = F.substr s0 su0 k
-             in (s1, su1, RTVar tv (RTVInfo b' k' v pol))
+             in (s1, su1, RTVar tv (RTVInfo b' k' True pol))
 
       go s su (RAllP π t) =
         let (ns_p, pname') = F.freshInNS (pname π) s
@@ -413,17 +408,16 @@ instance ( F.Subable r
         where
           substPVar s0 su0 π0 =
             let ((ns_pargs, su_pargs), pargs') =
-                  List.mapAccumR
+                  List.mapAccumL
                     (\(ns', su') (tb, b, e) ->
                       let (ns'', b') = F.freshInNS b ns'
                           su'' = F.extendSubstWithVar su' b b'
                           -- b must be in scope for substituting into e (which is typically EVar b)
-                          nsE = S.insert b ns'
-                          e' = F.substr nsE su' e
+                          e' = F.substr ns'' su'' e
                        in ((ns'', su''), (F.substr ns' su' tb, b', e'))
                     )
                     (s0, su0)
-                    (pargs π)
+                    (pargs π0)
              in
                 PV { pname = pname π0
                    , ptype = F.substr ns_pargs su_pargs (ptype π0)
@@ -475,7 +469,7 @@ instance Top r => Top (RTypeBV b v c tv r) where
 
 emapReft ::  ([b] -> r1 -> r2) -> [b] -> RTypeBV b v c tv r1 -> RTypeBV b v c tv r2
 emapReft f γ (RVar α r)        = RVar  α (f γ r)
-emapReft f γ (RAllT α t r)     = RAllT α (emapReft f γ t) (f γ r)
+emapReft f γ (RAllT α t r)     = RAllT α (emapReft f (maybe γ ((:γ) . fst) (rTVarToBind α)) t) (f γ r)
 emapReft f γ (RAllP π t)       = RAllP π (emapReft f γ t)
 emapReft f γ (RFun x i t t' r) = RFun  x i (emapReft f γ t) (emapReft f (x:γ) t') (f (x:γ) r)
 emapReft f γ (RApp c ts rs r)  = RApp  c (emapReft f γ <$> ts) (emapRef f γ <$> rs) (f γ r)

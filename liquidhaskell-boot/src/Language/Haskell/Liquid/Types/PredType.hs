@@ -111,18 +111,29 @@ dataConPSpecType :: Bool -> DataConP -> [(Var, SpecType)]
 dataConPSpecType allowTC dcp    = [(workX, workT), (wrapX, wrapT) ]
   where
     workT | isVanilla   = wrapT
-          | otherwise   = dcWorkSpecType   dc wrapT
+          | otherwise   = dcWorkSpecType   dc (dcpFreeTyVars dcp) wrapT
     wrapT               = dcWrapSpecType   allowTC  dc dcp
     workX               = dataConWorkId    dc            -- This is the weird one for GADTs
     wrapX               = dataConWrapId    dc            -- This is what the user expects to see
     isVanilla           = isVanillaDataCon dc
     dc                  = dcpCon dcp
 
-dcWorkSpecType :: DataCon -> SpecType -> SpecType
-dcWorkSpecType c wrT    = fromRTypeRep (meetWorkWrapRep c wkR wrR)
+dcWorkSpecType :: DataCon -> [RTyVar] -> SpecType -> SpecType
+dcWorkSpecType c specVars wrT = fromRTypeRep (meetWorkWrapRep c wkR wrR)
   where
     wkR                 = dataConWorkRep c
-    wrR                 = toRTypeRep wrT
+    -- The worker supplies the result telescope. Open the wrapper fields in
+    -- that scope before combining their refinements with the worker types.
+    wrR                 = toRTypeRep (openWrapper targets wrT)
+    (ghcVars, _, _, _)  = Ghc.dataConSig c
+    correspondence      = zip specVars (map rTyVar ghcVars)
+    targets             = [ Mb.fromMaybe v (lookup v correspondence)
+                          | (a, _) <- ty_vars (toRTypeRep wrT), let v = ty_var_value a ]
+
+    openWrapper (v:vs) (RAllT a t _)
+      | ty_var_value a == v = openWrapper vs t
+      | otherwise = openWrapper vs (subsTyVarMeet' (ty_var_value a, RVar v mempty) t)
+    openWrapper _ t = t
 
 dataConWorkRep :: DataCon -> SpecRep
 dataConWorkRep c = toRTypeRep
