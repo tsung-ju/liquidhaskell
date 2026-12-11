@@ -46,6 +46,7 @@ module Language.Haskell.Liquid.Types.Specs (
   , GhcSpecVars(..)
   , GhcSpecSig(..)
   , RefinementCheck(..)
+  , FamilyDirective(..), FamilyLogic(..), FamilyLogicMap(..), emptyFamilyLogicMap
   , GhcSpecNames(..)
   , GhcSpecTerm(..)
   , GhcSpecRefl(..)
@@ -184,6 +185,7 @@ data TargetSrc = TargetSrc
   , giDefVars   :: ![Var]                 -- ^ (Top-level) binders that are _defined_ in module
   , giUseVars   :: ![Var]                 -- ^ Binders that are _read_ in module
   , gsExports   :: !(HashSet StableName)  -- ^ `Name`s exported by the module being verified
+  , giFamInstEnvs :: !FamInstEnvs         -- ^ Family axioms visible to this module
   , gsFiTcs     :: ![TyCon]               -- ^ Family instance TyCons
   , gsFiDcs     :: ![(F.Symbol, DataCon)] -- ^ Family instance DataCons
   , gsPrimTcs   :: ![TyCon]               -- ^ Primitive GHC TyCons (from TysPrim.primTyCons)
@@ -319,10 +321,38 @@ data GhcSpecData = SpData
   }
   deriving Show
 
+-- Family directives retain resolved GHC names across interface files. Logical
+-- symbols in a define body refer to its parameters and SMT primitives.
+data FamilyDirective = ReflectFamily | DefineFamily [F.Symbol] Body
+  deriving (Eq, Show, Data, Generic)
+  deriving Hashable via Generically FamilyDirective
+  deriving Binary via Generically FamilyDirective
+
+-- A definition describes the result at its declared sort. Reflection
+-- supplies a predicate for ordinary calls and a type expression under
+-- a forall. Both forms check the same earlier equations before reducing.
+data FamilyLogic
+  = DefinedFamily [(F.Symbol, F.Sort)] F.Sort Body
+  | ReflectedFamily { familyFacts :: F.Equation
+                    , familyReduction :: F.Equation
+                    , familyScopedFacts :: Maybe F.Equation
+                    , familyChecks :: [F.Equation] }
+  deriving Show
+
+-- Reflected families share the closed kinds of the constructors they use.
+data FamilyLogicMap = FamilyLogicMap
+  { typeKindFacts :: Maybe F.Equation
+  , familyLogics :: HashMap TyCon FamilyLogic
+  } deriving Show
+
+emptyFamilyLogicMap :: FamilyLogicMap
+emptyFamilyLogicMap = FamilyLogicMap Nothing mempty
+
 data GhcSpecNames = SpNames
   { gsDconsP     :: ![F.Located DataCon]          -- ^ Predicated Data-Constructors, e.g. see tests/pos/Map.hs
   , gsTconsP     :: ![TyConP]                     -- ^ Predicated Type-Constructors, e.g. see tests/pos/Map.hs
   , gsTcEmbeds   :: !(F.TCEmb TyCon)              -- ^ Embedding GHC Tycons into fixpoint sorts e.g. "embed Set as Set_set"
+  , gsFamilies   :: !FamilyLogicMap
   , gsADTs       :: ![F.DataDecl]                 -- ^ ADTs extracted from Haskell 'data' definitions
   , gsTyconEnv   :: !TyConMap
   , gsDataConIds :: [Var]
@@ -449,6 +479,8 @@ data Spec lname ty = Spec
   , dsize      :: ![([F.Located ty], lname)]                          -- ^ Size measure to enforce fancy termination
   , bounds     :: !(RRBEnvV lname (F.Located ty))
   , axeqs      :: ![F.EquationV lname]                                -- ^ Equalities used for Proof-By-Evaluation
+  , scopedTypeBinders :: !Bool
+  , familyDirectives :: ![(F.Located LHName, FamilyDirective)]
   , defines    :: ![(F.Located LHName, LMapV lname)]                  -- ^ Logic aliases
   , usedDataCons :: S.HashSet LHName                                  -- ^ Data constructors used in specs
   } deriving (Data, Generic)
@@ -676,6 +708,8 @@ instance Semigroup (Spec lname ty) where
            , autosize   = S.union   (autosize s1)  (autosize s2)
            , bounds     = M.union   (bounds   s1)  (bounds   s2)
            , autois     = S.union   (autois s1)      (autois s2)
+           , scopedTypeBinders = scopedTypeBinders s1 || scopedTypeBinders s2
+           , familyDirectives = familyDirectives s1 ++ familyDirectives s2
            , defines    =            defines  s1 ++ defines  s2
            , usedDataCons = S.union (usedDataCons s1) (usedDataCons s2)
            }
@@ -723,6 +757,8 @@ instance Monoid (Spec lname ty) where
            , dsize      = []
            , axeqs      = []
            , bounds     = M.empty
+           , scopedTypeBinders = False
+           , familyDirectives = []
            , defines    = []
            , usedDataCons = mempty
            }
@@ -806,6 +842,9 @@ data LiftedSpec = LiftedSpec
   , liftedBounds     :: RRBEnvV LHName LocBareTypeLHName
   , liftedAxeqs      :: HashSet (F.EquationV LHName)
     -- ^ Equalities used for Proof-By-Evaluation
+  , liftedScopedTypeBinders :: Bool
+    -- ^ How the provider resolves type binders in refinements.
+  , liftedFamilyDirectives :: [(F.Located LHName, FamilyDirective)]
   , liftedDefines    :: HashMap F.Symbol (LMapV LHName)
     -- ^ Logic aliases
   , liftedUsedDataCons :: HashSet LHName
@@ -861,6 +900,8 @@ emptyLiftedSpec = LiftedSpec
   , liftedDsize      = mempty
   , liftedBounds     = mempty
   , liftedAxeqs      = mempty
+  , liftedScopedTypeBinders = False
+  , liftedFamilyDirectives = []
   , liftedDefines    = mempty
   , liftedUsedDataCons = mempty
   }
@@ -922,6 +963,7 @@ data GhcSrc = Src
   , _giDefVars   :: ![Var]                 -- ^ (Top-level) binders that are _defined_ in module
   , _giUseVars   :: ![Var]                 -- ^ Binders that are _read_ in module
   , _gsExports   :: !(HashSet StableName)  -- ^ `Name`s exported by the module being verified
+  , _giFamInstEnvs :: !FamInstEnvs         -- ^ Family axioms visible to this module
   , _gsFiTcs     :: ![TyCon]               -- ^ Family instance TyCons
   , _gsFiDcs     :: ![(F.Symbol, DataCon)] -- ^ Family instance DataCons
   , _gsPrimTcs   :: ![TyCon]               -- ^ Primitive GHC TyCons (from TysPrim.primTyCons)
@@ -957,6 +999,7 @@ toTargetSrc a = TargetSrc
   , giDefVars   = _giDefVars a
   , giUseVars   = _giUseVars a
   , gsExports   = _gsExports a
+  , giFamInstEnvs = _giFamInstEnvs a
   , gsFiTcs     = _gsFiTcs a
   , gsFiDcs     = _gsFiDcs a
   , gsPrimTcs   = _gsPrimTcs a
@@ -975,6 +1018,7 @@ fromTargetSrc a = Src
   , _giDefVars   = giDefVars a
   , _giUseVars   = giUseVars a
   , _gsExports   = gsExports a
+  , _giFamInstEnvs = giFamInstEnvs a
   , _gsFiTcs     = gsFiTcs a
   , _gsFiDcs     = gsFiDcs a
   , _gsPrimTcs   = gsPrimTcs a
@@ -1031,6 +1075,8 @@ toLiftedSpec a = LiftedSpec
   , liftedDsize      = dsize a
   , liftedBounds     = bounds a
   , liftedAxeqs      = S.fromList . axeqs $ a
+  , liftedScopedTypeBinders = scopedTypeBinders a
+  , liftedFamilyDirectives = familyDirectives a
   , liftedDefines    = M.fromList . map (first (lhNameToResolvedSymbol . F.val)) . defines $ a
   , liftedUsedDataCons = usedDataCons a
   }
@@ -1079,6 +1125,8 @@ unsafeFromLiftedSpec a = Spec
   , dsize      = liftedDsize  a
   , bounds     = liftedBounds a
   , axeqs      = S.toList . liftedAxeqs $ a
+  , scopedTypeBinders = liftedScopedTypeBinders a
+  , familyDirectives = liftedFamilyDirectives a
   , defines    = map (first (dummyLoc . makeLocalLHName)) . M.toList . liftedDefines $ a
   , usedDataCons = liftedUsedDataCons a
   }

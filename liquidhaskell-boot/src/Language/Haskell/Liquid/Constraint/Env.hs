@@ -19,6 +19,7 @@ module Language.Haskell.Liquid.Constraint.Env (
   , (+=)
   , extendEnvWithVV
   , addBinders
+  , addBind
   , addSEnv
   , addEEnv
   , addRewritesForNextBinding

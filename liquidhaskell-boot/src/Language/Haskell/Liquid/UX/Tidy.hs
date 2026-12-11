@@ -169,6 +169,7 @@ subsTyVarsAll
   :: (Eq k, Hashable k,
       IsReft r, Meet r, Eq (ReftVar r), TyConable c, SubsTy k (RType c k NoReft) c,
       SubsTy k (RType c k NoReft) r,
+      SubsTy k (RType c k NoReft) Sort,
       SubsTy k (RType c k NoReft) k,
       SubsTy k (RType c k NoReft) (RType c k NoReft),
       SubsTy k (RType c k NoReft) (RTVar Symbol Symbol c k),

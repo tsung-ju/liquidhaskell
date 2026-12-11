@@ -25,8 +25,10 @@ import           Data.Bifunctor
 import qualified Language.Fixpoint.Types                       as F
 
 import qualified Language.Haskell.Liquid.UX.CTags              as Tg
+import qualified Language.Haskell.Liquid.Transforms.TypeToLogic.Family as Family
 import           Language.Haskell.Liquid.Constraint.Fresh
 import           Language.Haskell.Liquid.Constraint.Env
+import           Language.Haskell.Liquid.Misc                 (condNull)
 import           Language.Haskell.Liquid.WiredIn               (dictionaryVar)
 import qualified Language.Haskell.Liquid.GHC.SpanStack         as Sp
 import           Language.Haskell.Liquid.GHC.Misc             ( hasBaseTypeVar, isDataConId) -- dropModuleNames, simplesymbol)
@@ -207,12 +209,12 @@ measEnv sp xts cbs _tcb lt1s lt2s asms itys hs info = CGE
   , litEnv   = F.fromListSEnv lts
   , constEnv = F.fromListSEnv lt2s
   , fenv     =
-      initFEnv $ filterHO $ concat
+      initFEnv $ typeSymbols ++ filterHO (concat
         [ tcb'
         , lts
         , second (rTypeSort tce . val) <$> gsMeas (gsData sp)
         , [(F.eqName e, eqSort e) | e <- gsImpAxioms (gsRefl sp)]
-        ]
+        ])
   , denv     = dmapty val $ gsDicts (gsSig sp)
   , recs     = S.empty
   , invs     = mempty
@@ -232,8 +234,10 @@ measEnv sp xts cbs _tcb lt1s lt2s asms itys hs info = CGE
   , cerr     = Nothing
   , cgInfo   = info
   , cgVar    = Nothing
+  , typeBinders = mempty
   }
   where
+      typeSymbols = condNull (typeToLogic (getConfig sp)) (Family.typeSortedSyms (gsFamilies (gsName sp)))
       tce         = gsTcEmbeds (gsName sp)
       filterHO xs = if higherOrderFlag sp then xs else filter (F.isFirstOrder . snd) xs
       lts         = lt1s ++ lt2s
@@ -291,6 +295,9 @@ initCGI cfg info = CGInfo {
   , hsWfs         = []
   , fixCs         = []
   , fixWfs        = []
+  , pendingEvidence = []
+  , usedTypeSymbols = Family.familySymbols (gsFamilies nspc)
+  , typeFacts     = M.empty
   , freshIndex    = 0
   , dataConTys    = []
   , binds         = F.emptyBindEnv
@@ -338,7 +345,12 @@ coreBindLits tce info
                 ++ [ (dconToSym dc, dconToSort dc) | dc <- dcons ]                  -- data constructors
   where
     src         = giSrc info
-    lconsts      = literalConst tce <$> literals (giCbs src)
+    lconsts      = literalConst tce <$> collect (giCbs src)
+    -- Fixpoint collects the strings in the encoded types. A Symbol outside
+    -- the SMT alphabet has an opaque view and must not be declared as a string.
+    collect
+      | typeToLogic (getConfig info) = termLiterals
+      | otherwise                   = literals
     dcons        = filter isDCon $ gsDataConIds $ gsName $ giSpec info
     dconToSort   = typeSort tce . expandTypeSynonyms . varType
     dconToSym    = F.symbol . idDataCon

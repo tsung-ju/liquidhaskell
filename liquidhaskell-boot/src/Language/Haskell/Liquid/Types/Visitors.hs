@@ -6,6 +6,7 @@
 module Language.Haskell.Liquid.Types.Visitors (
 
   CBVisitable (..)
+  , termLiterals
 
   -- * visitors
   , coreVisitor
@@ -141,6 +142,14 @@ instance CBVisitable AltCon where
   letVars  _              = []
   literals (LitAlt l)     = [l]
   literals _              = []
+
+-- | Literals in expressions and case alternatives, excluding type arguments.
+termLiterals :: [CoreBind] -> [Literal]
+termLiterals = coreVisitor (CoreVisitor const (\_ acc _ -> acc) collect) () []
+  where
+    collect _ acc (Lit l)          = l : acc
+    collect _ acc (Case _ _ _ cs)  = [l | Alt (LitAlt l) _ _ <- cs] ++ acc
+    collect _ acc _                = acc
 
 extendEnv :: (Eq a, Hashable a) => S.HashSet a -> [a] -> S.HashSet a
 extendEnv = foldl' (flip S.insert)

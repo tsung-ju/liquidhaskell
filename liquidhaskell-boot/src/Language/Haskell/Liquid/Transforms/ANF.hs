@@ -205,7 +205,11 @@ normalize γ (Let b e)
        -- Due to GHCs odd let-bindings (see tests/pos/lets.hs)
 
 normalize γ (Case e x t as)
-  = do n     <- normalizeName γ e
+  = do -- A coercion cannot occur as a term variable. Naming the
+       -- scrutinee would introduce a second case on that variable.
+       n     <- if UX.typeToLogic (aeCfg γ) && Ghc.isCoVar x
+                  then normalize γ e
+                  else normalizeName γ e
        x'    <- lift $ freshNormalVar γ τx -- rename "wild" to avoid shadowing
        let γ' = extendAnfEnv γ x x'
        as'   <- forM as $ \(Alt c xs e') -> fmap (Alt c xs) (stitch (incrCaseDepth c γ') e')

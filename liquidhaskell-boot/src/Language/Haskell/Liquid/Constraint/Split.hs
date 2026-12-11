@@ -67,6 +67,7 @@ import           Language.Haskell.Liquid.UX.Config
 import           Language.Haskell.Liquid.UX.Tidy ()
 
 
+import qualified Language.Haskell.Liquid.Transforms.TypeToLogic.Constraint as TypeToLogic
 import           Language.Haskell.Liquid.Constraint.Types
 import           Language.Haskell.Liquid.Constraint.Env
 import           Language.Haskell.Liquid.Constraint.Constraint
@@ -89,7 +90,7 @@ splitW (WfC γ t@(RAppTy t1 t2 _))
         return $ ws ++ ws' ++ ws''
 
 splitW (WfC γ t'@(RAllT a t _))
-  = do γ'  <- updateEnv γ a
+  = do γ'  <- TypeToLogic.enterSpecBinder γ a
        ws  <- bsplitW γ t'
        ws' <- splitW (WfC γ' t)
        return $ ws ++ ws'
@@ -154,13 +155,6 @@ splitfWithVariance f t1 t2 Bivariant     = (++) <$> f t1 t2 <*> f t2 t1
 splitfWithVariance f t1 t2 Covariant     = f t1 t2
 splitfWithVariance f t1 t2 Contravariant = f t2 t1
 
-updateEnv :: CGEnv -> RTVar F.Symbol F.Symbol RTyCon RTyVar -> CG CGEnv
-updateEnv γ a
-  | Just (x, s) <- rTVarToBind a
-  = γ += ("splitS RAllT", x, fmap (const mempty) s)
-  | otherwise
-  = return γ
-
 ------------------------------------------------------------
 splitC :: Bool -> SubC -> CG [FixSubC]
 ------------------------------------------------------------
@@ -221,21 +215,10 @@ splitC _ (SubC γ t1@(RAllP _ _) t2)
   = panic (Just $ getLocation γ) $ "Predicate in lhs of constraint:" ++ showpp t1 ++ "\n<:\n" ++ showpp t2
 
 splitC allowTC (SubC γ t1'@(RAllT α1 t1 _) t2'@(RAllT α2 t2 _))
-  |  α1 ==  α2
-  = do γ'  <- updateEnv γ α2
-       cs  <- bsplitC γ t1' t2'
-       cs' <- splitC allowTC $ SubC γ' t1 (F.subst su t2)
+  = do cs  <- bsplitC γ t1' t2'
+       (γ', t1'', t2'') <- TypeToLogic.openForallPair γ (α1, t1) (α2, t2)
+       cs' <- splitC allowTC $ SubC γ' t1'' t2''
        return (cs ++ cs')
-  | otherwise
-  = do γ'  <- updateEnv γ α2
-       cs  <- bsplitC γ t1' t2'
-       cs' <- splitC allowTC $ SubC γ' t1 (F.subst su t2'')
-       return (cs ++ cs')
-  where
-    t2'' = subsTyVarMeet' (ty_var_value α2, RVar (ty_var_value α1) mempty) t2
-    su = case (rTVarToBind α1, rTVarToBind α2) of
-          (Just (x1, _), Just (x2, _)) -> F.mkSubst [(x1, F.EVar x2)]
-          _                            -> F.mkSubst []
 
 splitC allowTC (SubC _ (RApp c1 _ _ _) (RApp c2 _ _ _)) | (if allowTC then isEmbeddedDict else isClass) c1 && c1 == c2
   = return []

@@ -1,7 +1,6 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE FlexibleContexts    #-}
 {-# LANGUAGE TupleSections       #-}
-{-# LANGUAGE RecordWildCards     #-}
 {-# LANGUAGE OverloadedStrings   #-}
 {-# LANGUAGE DeriveTraversable   #-}
 {-# LANGUAGE TypeOperators       #-}
@@ -40,6 +39,7 @@ import qualified Language.Fixpoint.Types.Config            as FC
 import qualified Language.Haskell.Liquid.GHC.Misc          as GM
 import           Language.Haskell.Liquid.GHC.Play          (getNonPositivesTyCon)
 import           Language.Haskell.Liquid.Misc              (condNull, thd5, foldMapM)
+import qualified Language.Haskell.Liquid.Transforms.TypeToLogic as TypeToLogic
 import           Language.Haskell.Liquid.Types.DataDecl
 import           Language.Haskell.Liquid.Types.Errors
 import           Language.Haskell.Liquid.Types.Names
@@ -213,6 +213,10 @@ checkDisjoint s1 s2 = checkUnique "disjoint" (S.toList s1 ++ S.toList s2)
 -- | Checking TargetSpec
 ----------------------------------------------------------------------------------------------
 
+-- BScope controls the scope of value binders in nested refinements.
+-- The second component gives each resolved forall its logical name and sort.
+type CheckScope = (BScope, SpecRTVar -> [(F.Symbol, F.SortedReft)])
+
 checkTargetSpec :: [Ms.BareSpec]
                 -> TargetSrc
                 -> F.SEnv F.SortedReft
@@ -267,7 +271,8 @@ checkTargetSpec specs src env cbs tsp
     clsSigs sp       = [ (v, t) | (v, t) <- gsTySigs sp, isJust (isClassOpId_maybe v) ]
     sigs             = gsTySigs (gsSig tsp) ++ gsAsmSigs (gsSig tsp) ++ gsCtors (gsData tsp)
     -- allowTC          = typeclass (getConfig sp)
-    bsc              = bscope (getConfig tsp)
+    bsc              = (bscope cfg, TypeToLogic.specBindings cfg)
+    cfg              = getConfig tsp
     noPrune          = not (pruneFlag tsp)
     txCtors ts       = [(v, fmap (mapReft (mapReftField (F.filterUnMatched temps))) t) | (v, t) <- ts]
     temps            = F.makeTemplates $ gsUnsorted $ gsData tsp
@@ -339,7 +344,7 @@ checkPlugged xs = mkDiagnostics mempty (map mkError (filter (hasHoleTy . val . s
 
 
 --------------------------------------------------------------------------------
-checkTySigs :: BScope
+checkTySigs :: CheckScope
             -> [CoreBind]
             -> F.TCEmb TyCon
             -> Bare.TyConMap
@@ -375,7 +380,7 @@ checkTySigs bsc cbs emb tcEnv senv sig =
                          Nothing -> pure emptyDiagnostics
                          Just t  -> check env (v, t)
 
-checkSigTExpr :: BScope -> F.TCEmb TyCon -> Bare.TyConMap -> F.SEnv F.SortedReft
+checkSigTExpr :: CheckScope -> F.TCEmb TyCon -> Bare.TyConMap -> F.SEnv F.SortedReft
               -> (Var, (LocSpecType, Maybe [Located F.Expr]))
               -> ElabM Diagnostics
 checkSigTExpr bsc emb tcEnv env (x, (t, es)) =
@@ -415,7 +420,7 @@ checkSizeFun emb env tys =
     isWiredInLenFn IdSizeFun           = False
     isWiredInLenFn (SymSizeFun locSym) = isWiredIn locSym
 
-checkInv :: BScope
+checkInv :: CheckScope
          -> F.TCEmb TyCon
          -> Bare.TyConMap
          -> F.SEnv F.SortedReft
@@ -426,7 +431,7 @@ checkInv bsc emb tcEnv env (_, t) =
   where
     err              = ErrInvt (GM.sourcePosSrcSpan $ loc t) (val t)
 
-checkIAl :: BScope
+checkIAl :: CheckScope
          -> F.TCEmb TyCon
          -> Bare.TyConMap
          -> F.SEnv F.SortedReft
@@ -436,7 +441,7 @@ checkIAl bsc emb tcEnv env ss =
   do ds <- traverse (checkIAlOne bsc emb tcEnv env) ss
      pure $ mconcat ds
 
-checkIAlOne :: BScope
+checkIAlOne :: CheckScope
             -> F.TCEmb TyCon
             -> Bare.TyConMap
             -> F.SEnv F.SortedReft
@@ -463,7 +468,7 @@ checkRTAliases msg _ as = err1s
     err1s               = checkDuplicateRTAlias msg as
 
 checkBind :: (PPrint v)
-          => BScope
+          => CheckScope
           -> Doc
           -> F.TCEmb TyCon
           -> Bare.TyConMap
@@ -509,7 +514,7 @@ checkTerminationExpr emb env (v, Loc l _ st, les) =
     rSort   = rTypeSortedReft emb
     cmpZero e = F.PAtom F.Le (F.expr (0 :: Int)) (val e)
 
-checkTy :: BScope
+checkTy :: CheckScope
         -> (Doc -> Error)
         -> F.TCEmb TyCon
         -> Bare.TyConMap
@@ -586,14 +591,14 @@ errTypeMismatch x t = ErrMismatch lqSp (pprint x) (text "Checked")  d1 d2 Nothin
 ------------------------------------------------------------------------------------------------
 -- | @checkRType@ determines if a type is malformed in a given environment ---------------------
 ------------------------------------------------------------------------------------------------
-checkRType :: BScope -> F.TCEmb TyCon -> F.SEnv F.SortedReft -> LocSpecType -> ElabM (Maybe Doc)
+checkRType :: CheckScope -> F.TCEmb TyCon -> F.SEnv F.SortedReft -> LocSpecType -> ElabM (Maybe Doc)
 ------------------------------------------------------------------------------------------------
-checkRType bsc emb senv lt =
+checkRType (bsc, tyToBind) emb senv lt =
   do ef <- ask
      let f env me r err = err <|> runReader (checkReft (F.srcSpan lt) env emb me r) ef
      pure $     checkAppTys st
             <|> checkAbstractRefs st
-            <|> efoldReft bsc cb (tyToBind emb) (rTypeSortedReft emb) f insertPEnv senv Nothing st
+            <|> efoldReft bsc cb tyToBind (rTypeSortedReft emb) f insertPEnv senv Nothing st
   where
     -- isErasable         = if allowTC then isEmbeddedDict else isClass
     st                 = val lt
@@ -601,12 +606,6 @@ checkRType bsc emb senv lt =
 
     insertPEnv p γ     = insertsSEnv γ (fmap (rTypeSortedReft emb) <$> pbinds p)
     pbinds p           = (pname p, pvarRType p :: RSort) : [(x, tx) | (tx, x, _) <- pargs p]
-
-tyToBind :: F.TCEmb TyCon -> SpecRTVar -> [(F.Symbol, F.SortedReft)]
-tyToBind emb = go . ty_var_info
-  where
-    go RTVInfo{..} = [(rtv_name, rTypeSortedReft emb rtv_kind)]
-    go RTVNoInfo{} = []
 
 checkAppTys :: RType RTyCon t t1 -> Maybe Doc
 checkAppTys = go

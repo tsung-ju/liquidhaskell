@@ -111,18 +111,25 @@ dataConPSpecType :: Bool -> DataConP -> [(Var, SpecType)]
 dataConPSpecType allowTC dcp    = [(workX, workT), (wrapX, wrapT) ]
   where
     workT | isVanilla   = wrapT
-          | otherwise   = dcWorkSpecType   dc wrapT
-    wrapT               = dcWrapSpecType   allowTC  dc dcp
+          | otherwise   = dcWorkSpecType   dc workerVars wrapT
+    (wrapT, workerVars) = dcWrapSpecType   allowTC  dc dcp
     workX               = dataConWorkId    dc            -- This is the weird one for GADTs
     wrapX               = dataConWrapId    dc            -- This is what the user expects to see
     isVanilla           = isVanillaDataCon dc
     dc                  = dcpCon dcp
 
-dcWorkSpecType :: DataCon -> SpecType -> SpecType
-dcWorkSpecType c wrT    = fromRTypeRep (meetWorkWrapRep c wkR wrR)
+dcWorkSpecType :: DataCon -> [RTyVar] -> SpecType -> SpecType
+dcWorkSpecType c targets wrT = fromRTypeRep (meetWorkWrapRep c wkR wrR)
   where
     wkR                 = dataConWorkRep c
-    wrR                 = toRTypeRep wrT
+    -- The result quantifies the worker's variables. Rename the wrapper's
+    -- field types to use those variables before combining the refinements.
+    wrR                 = toRTypeRep (openWrapper targets wrT)
+
+    openWrapper (v:vs) (RAllT a t _)
+      | ty_var_value a == v = openWrapper vs t
+      | otherwise = openWrapper vs (subsTyVarMeet' (ty_var_value a, RVar v mempty) t)
+    openWrapper _ t = t
 
 dataConWorkRep :: DataCon -> SpecRep
 dataConWorkRep c = toRTypeRep
@@ -190,10 +197,10 @@ strengthenRType wkT wrT = maybe wkT (strengthen wkT) (stripRTypeBase wrT)
 
 -- maybe a tc flag is unnecessary but I don't know if {-@ class ... @-}
 -- would reach here
-dcWrapSpecType :: Bool -> DataCon -> DataConP -> SpecType
+dcWrapSpecType :: Bool -> DataCon -> DataConP -> (SpecType, [RTyVar])
 dcWrapSpecType allowTC dc (DataConP _ _ vs ps cs yts rt _ _ _)
   = {- F.tracepp ("dcWrapSpecType: " ++ show dc ++ " " ++ F.showpp rt) $ -}
-    mkArrow makeVars' ps ts' rt'
+    (mkArrow makeVars' ps ts' rt', workerVars)
   where
     isCls    = Ghc.isClassTyCon $ Ghc.dataConTyCon dc
     (as0, sts) = unzip (reverse yts)
@@ -209,7 +216,9 @@ dcWrapSpecType allowTC dc (DataConP _ _ vs ps cs yts rt _ _ _)
     ts'      = map ("" , classRFInfo allowTC , , mempty) cs ++ yts'
     subst    = F.mkSubst [(x, F.EVar y) | (x, y) <- zip as1 bs]
     rt'      = F.subst subst rt
-    makeVars = filter (`elem` fvs) $ zipWith (\v a -> RTVar v (rTVarInfo a)) vs (fst $ splitForAllTyCoVars $ dataConRepType dc)
+    -- Keep the corresponding worker identity when an unused wrapper forall is omitted.
+    (makeVars, workerVars) = unzip [(a, rTyVar w) | (v, w) <- zip vs (fst $ splitForAllTyCoVars $ dataConRepType dc)
+                                                  , let a = RTVar v (rTVarInfo w), a `elem` fvs]
     makeVars' = map (, mempty) makeVars
     fvs = freeTyVars $ mkArrow [] ps ts' rt'
 
@@ -374,6 +383,7 @@ substRCon
   :: (PPrint t, PPrint t2, Eq tv, IsReft r, Hashable tv, PPrint tv, PPrint r,
       F.Subable r, F.Variable r ~ F.Symbol, ReftBind r ~ F.Symbol, ReftVar r ~ F.Symbol,
       SubsTy tv (RType RTyCon tv NoReft) r,
+      SubsTy tv (RType RTyCon tv NoReft) F.Sort,
       SubsTy tv (RType RTyCon tv NoReft) (RType RTyCon tv NoReft),
       SubsTy tv (RType RTyCon tv NoReft) RTyCon,
       SubsTy tv (RType RTyCon tv NoReft) tv,

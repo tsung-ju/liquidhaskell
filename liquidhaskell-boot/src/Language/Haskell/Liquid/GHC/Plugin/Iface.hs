@@ -50,7 +50,7 @@ type PayloadId = (Word64, Word64)
 --   :: (Word32, (Word64, Word64))
 -- @
 --
--- * @version@ is the marker format version, currently 1.
+-- * @version@ is the marker format version, currently 2.
 -- * The two fingerprint words form the 'PayloadId'
 --
 -- 'B.encode' writes these unsigned words consecutively in big-endian order:
@@ -82,9 +82,13 @@ payloadId bytes =
   let GHC.Fingerprint a b = GHC.fingerprintByteString bytes
    in (a, b)
 
+-- LiftedSpec v2 carries type-family directives as resolved names.
+formatVersion :: Word32
+formatVersion = 2
+
 payloadMarker :: PayloadId -> PayloadMarker
 payloadMarker fingerprint =
-  PayloadMarker $ BL.unpack $ B.encode (1 :: Word32, fingerprint)
+  PayloadMarker $ BL.unpack $ B.encode (formatVersion, fingerprint)
 
 -- | Checks that the marker has the expected version and extracts the
 -- fingerprint.
@@ -92,7 +96,7 @@ decodeMarker :: PayloadMarker -> Either String PayloadId
 decodeMarker (PayloadMarker bytes) = case B.decodeOrFail (BL.pack bytes) of
   Left (_, _, err) -> Left $ "Malformed LiquidHaskell interface marker: " ++ err
   Right (rest, _, (version :: Word32, fingerprint))
-    | version /= 1 -> Left "Unsupported LiquidHaskell interface version; rebuild dependencies."
+    | version /= formatVersion -> Left "Unsupported LiquidHaskell interface version; rebuild dependencies."
     | not (BL.null rest) -> Left "Malformed LiquidHaskell interface marker."
     | otherwise -> Right fingerprint
 

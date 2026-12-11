@@ -242,6 +242,14 @@ type SpecRTAlias = RTAlias RTyVar SpecType
 
 class SubsTy tv ty a where
   subt :: (tv, ty) -> a -> a
+  subt = subtWithSort Nothing
+
+  -- Core type application knows the embedded SMT sort of its argument.
+  -- Structural and logical occurrences must receive that argument together.
+  subtWithSort :: Maybe F.Sort -> (tv, ty) -> a -> a
+  subtWithSort _ = subt
+
+  {-# MINIMAL subt | subtWithSort #-}
 
 -- [NOTE:LIFTED-VAR-SYMBOLS]: Following NOTE:REFLECT-IMPORTS, by default
 -- each (lifted) `Var` is mapped to its `Symbol` via the `Symbolic Var`

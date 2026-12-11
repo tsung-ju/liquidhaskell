@@ -4,6 +4,7 @@
 
 module Language.Haskell.Liquid.Constraint.ToFixpoint
   ( cgInfoFInfo
+  , solverQueries
   , fixConfig
   , refinementEQs
   , canRewrite
@@ -15,6 +16,8 @@ import           Liquid.GHC.API (Var, Id, TyCon)
 import qualified Language.Fixpoint.Types.Config as FC
 import qualified Language.Fixpoint.Types        as F
 import           Language.Fixpoint.Solver.Rewrite (matchExpr)
+import qualified Language.Haskell.Liquid.Transforms.TypeToLogic.Family as Family
+import           Language.Haskell.Liquid.Transforms.TypeToLogic.Constraint (scopeTypePremises, withTypeFacts)
 import           Language.Haskell.Liquid.Constraint.Types
 import qualified Language.Haskell.Liquid.Types.RefType as RT
 import           Language.Haskell.Liquid.Constraint.Qualifier
@@ -57,6 +60,7 @@ fixConfig tgt cfg = FC.defConfig
   , FC.noslice        = noslice           cfg
   , FC.rewriteAxioms  = allowPLE   cfg
   , FC.pleUndecGuards = pleWithUndecidedGuards cfg
+  , FC.pleSkipRepeatedCalls = typeToLogic cfg
   , FC.etabeta        = etabeta    cfg
   , FC.localRewrites  = dependantCase cfg
   , FC.etaElim        = extensionality cfg
@@ -68,38 +72,52 @@ fixConfig tgt cfg = FC.defConfig
   , FC.inlineANFBinds = inlineANFBindings cfg
   }
 
+-- | A self-contained query for callers that solve in a single pass.
 cgInfoFInfo :: TargetInfo -> CGInfo -> IO (F.FInfo Cinfo)
-cgInfoFInfo info cgi = return (targetFInfo info cgi)
+cgInfoFInfo info cgi = return (Mb.fromMaybe initial strengthened)
+  where
+    (initial, strengthened) = solverQueries info cgi
+
+solverQueries :: TargetInfo -> CGInfo -> (F.FInfo Cinfo, Maybe (F.FInfo Cinfo))
+solverQueries info cgi = (targetFInfo info cgi, targetFInfo info <$> withTypeFacts cgi)
 
 targetFInfo :: TargetInfo -> CGInfo -> F.FInfo Cinfo
 targetFInfo info cgi = mappend (mempty { F.ae = ax, F.lrws = localRewrites cgi }) fi
   where
     fi               = F.fi cs ws bs ls consts ks qs bi aHO aHOqs es mempty adts
-    cs               = fixCs    cgi
+    cs | typeToLogic cfg && allowPLE cfg = map prepare (fixCs cgi)
+       | otherwise                       = fixCs cgi
+    prepare c | doExpand (giSpec info) cfg c = scopeTypePremises c
+              | otherwise                    = c
     ws               = fixWfs   cgi
     bs               = binds    cgi
-    ls               = fEnv     cgi
-    consts           = cgConsts cgi
+    ls               = tyCons <> foldr F.deleteSEnv (fEnv cgi) unused
+    consts           = tyCons <> cgConsts cgi
     ks               = kuts     cgi
     cfg              = getConfig info
     makeDecls        = adtFlag cfg
-    adts             = if makeDecls then cgADTs   cgi else mempty
-    qs               = giQuals info (fEnv cgi)
+    adts             = typeDecls ++ if makeDecls then cgADTs cgi else mempty
+    (tyCons, typeDecls, unused)
+      | typeToLogic cfg = Family.makeDeclarations (usedTypeSymbols cgi)
+      | otherwise       = mempty
+    qs               = giQuals info ls
     bi               = (\x -> Ci x Nothing Nothing) <$> bindSpans cgi
     aHO              = allowHO cgi
     aHOqs            = higherOrderFlag info
     es               = [] -- makeAxioms info
-    ax               = makeAxiomEnvironment info (dataConTys cgi) (F.cm fi)
+    ax               = makeAxiomEnvironment info cgi (F.cm fi)
     -- msg              = show . map F.symbol . M.keys . tyConInfo
 
-makeAxiomEnvironment :: TargetInfo -> [(Var, SpecType)] -> M.HashMap F.SubcId (F.SubC Cinfo) -> F.AxiomEnv
-makeAxiomEnvironment info xts fcs
+makeAxiomEnvironment :: TargetInfo -> CGInfo -> M.HashMap F.SubcId (F.SubC Cinfo) -> F.AxiomEnv
+makeAxiomEnvironment info cgi fcs
   = F.AEnv eqs
-           (concatMap makeSimplify xts)
+           (concatMap makeSimplify xts ++ familyMeasures)
            (doExpand sp cfg <$> fcs)
            (makeRewrites info <$> fcs)
   where
-    eqs      = axioms
+    eqs      = axioms ++ familyEqs
+    xts      = dataConTys cgi
+    (familyEqs, familyMeasures) = Family.makeAxioms (usedTypeSymbols cgi) (gsFamilies (gsName sp))
     cfg      = getConfig  info
     sp       = giSpec     info
     axioms   = gsMyAxioms refl ++ gsImpAxioms refl

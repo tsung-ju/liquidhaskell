@@ -109,6 +109,7 @@ defConfig = Config
   , pruneUnsorted                 = False
   , notermination                 = False
   , nopositivity                  = False
+  , typeToLogic                   = False
   , rankNTypes                    = False
   , noclasscheck                  = False
   , nostructuralterm              = False
@@ -240,6 +241,8 @@ lhOptions =
       "Disable Termination Check"
   , opt [] ["no-positivity-check"] (NoArg $ fm $ \c -> c { nopositivity = True })
       "Disable Data Type Positivity Check"
+  , opt [] ["type-to-logic"] (NoArg $ fm $ \c -> c { typeToLogic = True })
+      "Allow refinements to refer to types and enable type family reflection"
   , opt [] ["rankNTypes"] (NoArg $ fm $ \c -> c { rankNTypes = True })
       "Adds precise reasoning on presence of rankNTypes"
   , opt [] ["no-class-check", "noclasscheck"] (NoArg $ fm $ \c -> c { noclasscheck = True })

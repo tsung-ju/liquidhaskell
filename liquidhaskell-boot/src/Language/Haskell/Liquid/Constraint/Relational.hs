@@ -15,10 +15,12 @@ module Language.Haskell.Liquid.Constraint.Relational (consAssmRel, consRelTop) w
 
 import           Control.Monad (foldM, forM_)
 import           Data.Bifunctor                                 ( Bifunctor(bimap) )
+import           Data.Function                                  ( applyWhen )
 import qualified Data.List                                      as L
 import           Data.String                                    ( IsString(..) )
 import qualified Language.Fixpoint.Types                        as F
 import qualified Language.Fixpoint.Types.Visitor                as F
+import qualified Language.Haskell.Liquid.Transforms.TypeToLogic.Constraint as TypeToLogic
 import           Language.Haskell.Liquid.Constraint.Env
 import           Language.Haskell.Liquid.Constraint.Fresh
 import           Language.Haskell.Liquid.Constraint.Monad
@@ -31,13 +33,15 @@ import           Liquid.GHC.API                 ( Alt
                                                 , CoreExpr
                                                 , Expr(..)
                                                 , Type
-                                                , TyVar
                                                 , Var(..))
+import qualified GHC.Core.FVs                  as Ghc (exprsFreeVars)
+import qualified GHC.Types.Var                 as Ghc (isTyCoVar)
 import qualified Liquid.GHC.API                as Ghc
 import qualified Language.Haskell.Liquid.GHC.Misc               as GM
 import qualified Language.Haskell.Liquid.GHC.SpanStack          as Sp
 import           Language.Haskell.Liquid.GHC.TypeRep            ()
 import           Language.Haskell.Liquid.Misc
+import           Language.Haskell.Liquid.Types.Visitors (letVars)
 import           Language.Haskell.Liquid.Types.Fresh
 import           Language.Haskell.Liquid.Types.Literals
 import           Language.Haskell.Liquid.Types.RType
@@ -82,7 +86,7 @@ consAssmRel _ _ (ψ, γ) (x, y, t, s, _, rp) = traceChk "Assm" x y t s p $ do
     p' = L.foldl (\q (v, u) -> unapplyRelArgsR v u q) rp (zip vs us)
 
 consRelTop :: Config -> TargetInfo -> CGEnv -> PrEnv -> (Var, Var, LocSpecType, LocSpecType, RelExpr, RelExpr) -> CG ()
-consRelTop _ ti γ ψ (x, y, t, s, ra, rp) = traceChk "Init" e d t s p $ do
+consRelTop cfg ti γ ψ (x, y, t, s, ra, rp) = traceChk "Init" e d t s p $ do
   subUnarySig γ' x t'
   subUnarySig γ' y s'
   consRelCheckBind γ' ψ e d t' s' ra rp
@@ -91,7 +95,7 @@ consRelTop _ ti γ ψ (x, y, t, s, ra, rp) = traceChk "Init" e d t s p $ do
     γ' = γ `setLocation` Sp.Span (GM.fSrcSpan (F.loc t))
     cbs = giCbs $ giSrc ti
     e = lookupBind x cbs
-    d = lookupBind y cbs
+    d = applyWhen (typeToLogic cfg) (separateTyCoBinders e) (lookupBind y cbs)
     t' = removeAbsRef $ val t
     s' = removeAbsRef $ val s
 
@@ -223,26 +227,17 @@ consRelCheck γ ψ l1@(Lam α1 e1) e2 rt1@(RAllT s1 t1 r1) t2 p
   | Ghc.isTyVar α1
   = traceChk "Lam Type L" l1 e2 rt1 t2 p $ do
     entlFunReft γ r1 "consRelCheck Lam Type"
-    γ'  <- γ `extendWithTyVar` α1
-    consRelCheck γ' ψ e1 e2 (sb (s1, α1) t1) t2 p
-  where sb (s, α) = subsTyVarMeet' (ty_var_value s, rVar α)
+    γ'  <- TypeToLogic.enterTyVar γ α1
+    t1' <- TypeToLogic.openTyVar γ' s1 α1 t1
+    consRelCheck γ' ψ e1 e2 t1' t2 p
 
 consRelCheck γ ψ e1 l2@(Lam α2 e2) t1 rt2@(RAllT s2 t2 r2) p
   | Ghc.isTyVar α2
   = traceChk "Lam Type" e1 l2 t1 rt2 p $ do
     entlFunReft γ r2 "consRelCheck Lam Type"
-    γ'  <- γ `extendWithTyVar` α2
-    consRelCheck γ' ψ e1 e2 t1 (sb (s2, α2) t2) p
-  where sb (s, α) = subsTyVarMeet' (ty_var_value s, rVar α)
-
-consRelCheck γ ψ l1@(Lam α1 e1) l2@(Lam α2 e2) rt1@(RAllT s1 t1 r1) rt2@(RAllT s2 t2 r2) p
-  | Ghc.isTyVar α1 && Ghc.isTyVar α2
-  = traceChk "Lam Type" l1 l2 rt1 rt2 p $ do
-    entlFunRefts γ r1 r2 "consRelCheck Lam Type"
-    γ'  <- γ `extendWithTyVar` α1
-    γ'' <- γ' `extendWithTyVar` α2
-    consRelCheck γ'' ψ e1 e2 (sb (s1, α1) t1) (sb (s2, α2) t2) p
-  where sb (s, α) = subsTyVarMeet' (ty_var_value s, rVar α)
+    γ'  <- TypeToLogic.enterTyVar γ α2
+    t2' <- TypeToLogic.openTyVar γ' s2 α2 t2
+    consRelCheck γ' ψ e1 e2 t1 t2' p
 
 consRelCheck γ ψ l1@(Lam x1 e1) l2@(Lam x2 e2) rt1@(RFun v1 _ s1 t1 r1) rt2@(RFun v2 _ s2 t2 r2) pr@(F.PImp q p)
   = traceChk "Lam Expr" l1 l2 rt1 rt2 pr $ do
@@ -285,18 +280,18 @@ consRelCheck γ ψ l1@(Let (Rec ((x1, d1):bs1)) e1) l2@(Let (Rec ((x2, d2):bs2))
 consRelCheck γ ψ c1@(Case e1 x1 _ alts1) e2 t1 t2 p =
   traceChk "Case Async L" c1 e2 t1 t2 p $ do
     s1 <- consUnarySynth γ e1
-    γ' <- γ += ("consRelCheck Case Async L", x1', s1)
+    γ' <- γ += ("consRelCheck Case Async L", F.symbol x1', s1)
     forM_ alts1 $ consRelCheckAltAsyncL γ' ψ t1 t2 p x1' s1 e2
   where
-    x1' = F.symbol $ mkCopyWithSuffix relSuffixL x1
+    x1' = mkCopyWithSuffix relSuffixL x1
 
 consRelCheck γ ψ e1 c2@(Case e2 x2 _ alts2) t1 t2 p =
   traceChk "Case Async R" e1 c2 t1 t2 p $ do
     s2 <- consUnarySynth γ e2
-    γ' <- γ += ("consRelCheck Case Async R", x2', s2)
+    γ' <- γ += ("consRelCheck Case Async R", F.symbol x2', s2)
     forM_ alts2 $ consRelCheckAltAsyncR γ' ψ t1 t2 p e1 x2' s2
   where
-    x2' = F.symbol $ mkCopyWithSuffix relSuffixR x2
+    x2' = mkCopyWithSuffix relSuffixR x2
 
 consRelCheck γ ψ e d t1 t2 p =
   traceChk "Synth" e d t1 t2 p $ do
@@ -306,35 +301,39 @@ consRelCheck γ ψ e d t1 t2 p =
   addC (SubC γ s1 t1) ("consRelCheck (Synth): s1 = " ++ F.showpp s1 ++ " t1 = " ++ F.showpp t1)
   addC (SubC γ s2 t2) ("consRelCheck (Synth): s2 = " ++ F.showpp s2 ++ " t2 = " ++ F.showpp t2)
 
-consExtAltEnv :: CGEnv -> F.Symbol -> SpecType -> AltCon -> [Var] -> CoreExpr -> String -> CG (CGEnv, CoreExpr)
+consExtAltEnv :: CGEnv -> Var -> SpecType -> AltCon -> [Var] -> CoreExpr -> String -> CG (CGEnv, CoreExpr)
 consExtAltEnv γ x s c bs e suf = do
-  ct <- ctorTy γ c s
-  unapply γ x s bs (removeAbsRef ct) e suf
+  scoped <- TypeToLogic.enterCoreBinders γ (x:bs)
+  ct <- ctorTy scoped (Ghc.varType x) c s
+  unapply scoped (F.symbol x) s bs (removeAbsRef ct) e suf
 
 consRelCheckAltAsyncL :: CGEnv -> PrEnv -> SpecType -> SpecType -> F.Expr ->
-  F.Symbol -> SpecType -> CoreExpr -> Alt CoreBndr -> CG ()
+  Var -> SpecType -> CoreExpr -> Alt CoreBndr -> CG ()
 consRelCheckAltAsyncL γ ψ t1 t2 p x1 s1 e2 (Ghc.Alt c bs1 e1) = do
   (γ', e1') <- consExtAltEnv γ x1 s1 c bs1 e1 relSuffixL
   consRelCheck γ' ψ e1' e2 t1 t2 p
 
 consRelCheckAltAsyncR :: CGEnv -> PrEnv -> SpecType -> SpecType -> F.Expr ->
-  CoreExpr -> F.Symbol -> SpecType -> Alt CoreBndr -> CG ()
+  CoreExpr -> Var -> SpecType -> Alt CoreBndr -> CG ()
 consRelCheckAltAsyncR γ ψ t1 t2 p e1 x2 s2 (Ghc.Alt c bs2 e2) = do
   (γ', e2') <- consExtAltEnv γ x2 s2 c bs2 e2 relSuffixR
   consRelCheck γ' ψ e1 e2' t1 t2 p
 
-ctorTy :: CGEnv -> AltCon -> SpecType -> CG SpecType
-ctorTy γ (DataAlt c) (RApp _ ts _ _)
-  | Just ct <- mbct = refreshTy $ ct `instantiateTys` ts
+ctorTy :: CGEnv -> Type -> AltCon -> SpecType -> CG SpecType
+ctorTy γ scrut (DataAlt c) (RApp _ ts _ _)
+  | Just ct <- mbct = TypeToLogic.instantiateConstructor γ scrut ct ts >>= refreshTy
   | Nothing <- mbct = F.panic $ "ctorTy: data constructor out of scope" ++ F.showpp c
   where mbct = γ ?= F.symbol (Ghc.dataConWorkId c)
-ctorTy _ (DataAlt _) t =
+ctorTy _ _ (DataAlt _) t =
   F.panic $ "ctorTy: type " ++ F.showpp t ++ " doesn't have top-level data constructor"
-ctorTy _ (LitAlt c) _ = return $ uTop <$> literalFRefType c
-ctorTy _ DEFAULT t = return t
+ctorTy _ _ (LitAlt c) _ = return $ uTop <$> literalFRefType c
+ctorTy _ _ DEFAULT t = return t
 
 unapply :: CGEnv -> F.Symbol -> SpecType -> [Var] -> SpecType -> CoreExpr -> String -> CG (CGEnv, CoreExpr)
-unapply γ y yt (z : zs) (RFun x _ s t _) e suffix = do
+unapply γ y yt (z : zs) (RAllT a t _) e suffix | Ghc.isTyVar z = do
+  t' <- TypeToLogic.openTyVar γ a z t
+  unapply γ y yt zs t' e suffix
+unapply γ y yt (z : zs) (RFun x _ s t _) e suffix | not (Ghc.isTyVar z) = do
   γ' <- γ += ("unapply arg", evar, s)
   unapply γ' y yt zs (t `F.subst1` (x, F.EVar evar)) e' suffix
   where
@@ -346,13 +345,6 @@ unapply γ y yt [] t e _ = do
   let yt' = t `meet` yt
   γ' <- γ += ("unapply res", y, yt')
   return $ traceWhenLoud ("SCRUTINEE " ++ F.showpp (y, yt')) (γ', e)
-
-instantiateTys :: SpecType -> [SpecType] -> SpecType
-instantiateTys = L.foldl' go
- where
-  go (RAllT α tbody _) t = subsTyVarMeet' (ty_var_value α, t) tbody
-  go tbody             t =
-    F.panic $ "instantiateTys: non-polymorphic type " ++ F.showpp tbody ++ " to instantiate with " ++ F.showpp t
 
 --------------------------------------------------------------
 -- Core Synthesis Rules --------------------------------------
@@ -370,14 +362,16 @@ consRelSynth γ ψ a1@(App e1 d1) e2 | Type t1 <- GM.unTickExpr d1 =
     (ft1', t2, ps) <- consRelSynth γ ψ e1 e2
     let (α1, ft1, _) = unRAllT ft1' "consRelSynth App Ty L"
     t1' <- trueTy (typeclass (getConfig γ)) t1
-    return (subsTyVarMeet' (ty_var_value α1, t1') ft1, t2, ps)
+    t <- TypeToLogic.instantiateForall γ α1 t1 t1' ft1
+    return (t, t2, ps)
 
 consRelSynth γ ψ e1 a2@(App e2 d2) | Type t2 <- GM.unTickExpr d2 =
   traceSyn "App Ty R" e1 a2 $ do
     (t1, ft2', ps) <- consRelSynth γ ψ e1 e2
     let (α2, ft2, _) = unRAllT ft2' "consRelSynth App Ty R"
     t2' <- trueTy (typeclass (getConfig γ)) t2
-    return (t1, subsTyVarMeet' (ty_var_value α2, t2') ft2, ps)
+    t <- TypeToLogic.instantiateForall γ α2 t2 t2' ft2
+    return (t1, t, ps)
 
 consRelSynth γ ψ a1@(App e1 d1) a2@(App e2 d2) = traceSyn "App Exp Exp" a1 a2 $ do
   (ft1, ft2, fps) <- consRelSynth γ ψ e1 e2
@@ -465,9 +459,9 @@ consUnarySynth γ e'@(App e d) =
   consUnarySynthApp γ et d
 consUnarySynth γ e'@(Lam α e) | Ghc.isTyVar α =
                              traceUSyn "LamTyp" e' $ do
-  γ' <- γ `extendWithTyVar` α
+  γ' <- TypeToLogic.enterTyVar γ α
   t' <- consUnarySynth γ' e
-  return $ removeAbsRef $ RAllT (makeRTVar $ rTyVar α) t' mempty
+  return $ removeAbsRef $ RAllT (TypeToLogic.coreBinder γ α) t' mempty
 consUnarySynth γ e@(Lam x d)  =
   traceUSyn "Lam" e $ do
   let Ghc.FunTy { ft_arg = s' } = checkFun e $ Ghc.exprType e
@@ -518,7 +512,7 @@ consUnarySynthApp γ (RFun x _ s t _) d@(Var y) = do
   return $ t `F.subst1` (x, F.EVar $ F.symbol y)
 consUnarySynthApp γ (RAllT α t _) (Type s) = do
     s' <- trueTy (typeclass (getConfig γ)) s
-    return $ subsTyVarMeet' (ty_var_value α, s') t
+    TypeToLogic.instantiateForall γ α s s' t
 consUnarySynthApp _ RFun{} d =
   F.panic $ "consUnarySynthApp expected Var as a funciton arg, got " ++ F.showpp d
 consUnarySynthApp γ t@(RAllP{}) e
@@ -662,13 +656,6 @@ concl :: F.Expr -> F.Expr
 concl (F.PImp _ p) = concl p
 concl p            = p
 
-extendWithTyVar :: CGEnv -> TyVar -> CG CGEnv
-extendWithTyVar γ a
-  | isValKind (Ghc.tyVarKind a)
-  = γ += ("extendWithTyVar", F.symbol a, kindToRType $ Ghc.tyVarKind a)
-  | otherwise
-  = return γ
-
 matchFunArgs :: SpecType -> SpecType -> F.Symbol -> F.Expr
 matchFunArgs (RAllT _ t1 _) t2 x = matchFunArgs t1 t2 x
 matchFunArgs t1 (RAllT _ t2 _) x = matchFunArgs t1 t2 x
@@ -719,6 +706,20 @@ mkCopyWithName s v =
 
 mkCopyWithSuffix :: String -> Var -> Var
 mkCopyWithSuffix s v = mkCopyWithName (Ghc.getOccString v ++ s) v
+
+-- consRelCheckBind checks both bodies under the signature's type parameters.
+-- Keep these shared when comparing a function with itself. Existentials
+-- bound inside the bodies can differ between the two calls.
+separateTyCoBinders :: CoreBind -> CoreBind -> CoreBind
+separateTyCoBinders left right = case right of
+  NonRec v rhs -> NonRec v (rename rhs)
+  Rec pairs    -> Rec [(v, rename rhs) | (v, rhs) <- pairs]
+  where
+    rhss = Ghc.rhssOfBind left
+    leftScope = Ghc.exprsFreeVars rhss `Ghc.extendVarSetList`
+                filter Ghc.isTyCoVar (concatMap (letVars . xbody) rhss)
+    rename rhs = Ghc.substExpr (Ghc.mkEmptySubst scope) rhs
+      where scope = Ghc.mkInScopeSet (leftScope `Ghc.unionVarSet` Ghc.exprFreeVars rhs)
 
 lookupBind :: Var -> [CoreBind] -> CoreBind
 lookupBind x bs = case lookup x (concatMap binds bs) of

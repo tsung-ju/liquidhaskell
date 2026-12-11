@@ -1202,6 +1202,7 @@ executable unit-neg
                     , Exponential1NegTest
                     , Exponential2NegTest
                     , ExponentiationNegTest
+                    , ExtraNestedForall
                     , Fail1
                     , Fail
                     , FilterAbs
@@ -1353,6 +1354,42 @@ executable unit-neg
                     , Truespec
                     , Tyclass0_unsafe
                     , TypeLitNat
+                    , TypeToLogicAmbiguousBinder
+                    , TypeToLogicBranchScope
+                    , TypeToLogicCancellation
+                    , TypeToLogicCaseScope
+                    , TypeToLogicClosedFamilyApartness
+                    , TypeToLogicConstraintArrow
+                    , TypeToLogicCyclicEquality
+                    , TypeToLogicCyclicMatch
+                    , TypeToLogicFamilyArgument
+                    , TypeToLogicFamilyGuard
+                    , TypeToLogicFamilyKindMismatch
+                    , TypeToLogicFamilyLaw
+                    , TypeToLogicFamilyRefinement
+                    , TypeToLogicFamilyRepeated
+                    , TypeToLogicFamilySort
+                    , TypeToLogicFamilyValues
+                    , TypeToLogicForallCaptures
+                    , TypeToLogicForallStuck
+                    , TypeToLogicForallVisibility
+                    , TypeToLogicImport
+                    , TypeToLogicImportSource
+                    , TypeToLogicKindApartness
+                    , TypeToLogicLazyIndex
+                    , TypeToLogicListKinds
+                    , TypeToLogicNativeScope
+                    , TypeToLogicNonInjectiveFamily
+                    , TypeToLogicNonInjectiveSynonym
+                    , TypeToLogicNullaryFamily
+                    , TypeToLogicPhantomBinder
+                    , TypeToLogicPromotedCycle
+                    , TypeToLogicPromotedFields
+                    , TypeToLogicRankNPhantomBinder
+                    , TypeToLogicRepresentationalRole
+                    , TypeToLogicStuckBool
+                    , TypeToLogicStuckFamily
+                    , TypeToLogicSymbolStuck
                     , Variance
                     , Vector00
                     , Vector0a
@@ -1812,6 +1849,21 @@ executable unit-pos-3
                     , TypeAlias
                     , TypeLitNat
                     , TypeLitString
+                    , TypeToLogic
+                    , TypeToLogicApplications
+                    , TypeToLogicBinderNames
+                    , TypeToLogicCompatibility
+                    , TypeToLogicFamily
+                    , TypeToLogicFamilyDefine
+                    , TypeToLogicFamilyKinds
+                    , TypeToLogicFamilyProvider
+                    , TypeToLogicForallFamily
+                    , TypeToLogicForcedEquality
+                    , TypeToLogicGHCEquality
+                    , TypeToLogicIndices
+                    , TypeToLogicNonconfluence
+                    , TypeToLogicRows
+                    , TypeToLogicSymbols
                     , Tyvar
                     , UnboxedTuplesAndTH
                     , UnboxedTuples
@@ -2206,6 +2258,8 @@ executable relational-pos
                     , MapFusion
                     , MutRec
                     , SndOrdPredNonRel
+                    , TypeToLogicCaseBinders
+                    , TypeToLogicExistential
 
     build-depends:    base
                     , liquid-prelude
@@ -2233,6 +2287,7 @@ executable relational-neg
                     , CaseOnRec
                     , CheckedImp
                     , SndOrdPred
+                    , TypeToLogicIndependentIndices
 
     build-depends:    base
                     , liquid-prelude
@@ -2826,12 +2881,15 @@ test-suite tasty
     main-is:          Main.hs
     other-modules:    ErrorFilterReportTests
                     , RTypeOpTests
+                    , RefTypeSubstitutionTests
+                    , TypeToLogicGHCTests
     hs-source-dirs:   tasty
     build-depends:    base
                     , liquid-fixpoint
                     , mtl
                     , tasty
                     , tasty-hunit
+                    , ghc
                     , liquidhaskell-boot
     ghc-options:      -threaded -Werror
 

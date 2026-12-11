@@ -51,6 +51,8 @@ module Language.Haskell.Liquid.Types.RType (
   -- * Type Variables
   , RTVar (..), RTVInfo (..)
   , makeRTVar
+  , rTVarName, rTVarLogicName
+  , setRTVarName
   , rTVarToBind
   , setRtvPol
 
@@ -817,6 +819,8 @@ data RTypeBV b v c tv r
     --   above example. If @rtv_is_val@ is True in the variable's info, the
     --   type variable also introduces an expression-level binder (a "value
     --   type variable") with name @rtv_name@ and kind @rtv_kind@.
+    --   For other resolved type variables, TypeToLogic uses the declared
+    --   kind to determine the logical sort of @rtv_name@.
     --
     -- * @rt_ty@ is the body of the quantified type, e.g. @a -> a@
     --
@@ -1104,7 +1108,7 @@ data RTVInfo b v c tv
   = RTVNoInfo { rtv_is_pol :: Bool }
   | RTVInfo { rtv_name   :: b
             , rtv_kind   :: RTypeBV b v c tv (NoReftBV b v)
-            , rtv_is_val :: Bool
+            , rtv_is_val :: Bool -- Nat/Symbol with a value-level embedding in rtv_kind
             , rtv_is_pol :: Bool -- true iff the type variable gets instantiated with
                                  -- any refinement (ie is polymorphic on refinements),
                                  -- false iff instantiation is with true refinement
@@ -1114,6 +1118,21 @@ data RTVInfo b v c tv
 
 setRtvPol :: RTVar b v c tv -> Bool -> RTVar b v c tv
 setRtvPol (RTVar a i) b = RTVar a (i{rtv_is_pol = b})
+
+-- | Logical binder of a quantified type variable, when it has been resolved.
+rTVarName :: RTVar b v c tv -> Maybe b
+rTVarName (RTVar _ RTVInfo{rtv_name = x}) = Just x
+rTVarName _ = Nothing
+
+-- Which quantified variables can a refinement refer to in this module?
+rTVarLogicName :: Config -> RTVar b v c tv -> Maybe b
+rTVarLogicName cfg
+  | typeToLogic cfg = rTVarName
+  | otherwise       = fmap fst . rTVarToBind
+
+setRTVarName :: b -> RTVar b v c tv -> RTVar b v c tv
+setRTVarName x (RTVar tv info@RTVInfo{}) = RTVar tv info{rtv_name = x}
+setRTVarName _ a = a
 
 rTVarToBind :: RTVar b v c tv -> Maybe (b, RTypeBV b v c tv (NoReftBV b v))
 rTVarToBind = go . ty_var_info

@@ -13,6 +13,7 @@ import Prelude hiding (error)
 import qualified Data.Bifunctor as Bifunctor
 import Data.Generics.Aliases (mkT)
 import Data.Generics.Schemes (everywhere)
+import Data.Tuple (swap)
 
 import           Text.PrettyPrint.HughesPJ
 import qualified Control.Exception                 as Ex
@@ -32,7 +33,9 @@ import           Language.Haskell.Liquid.Types.RefType
 import           Language.Haskell.Liquid.Types.RType
 import           Language.Haskell.Liquid.Types.RTypeOp
 import           Language.Haskell.Liquid.Types.Types
+import           Language.Haskell.Liquid.UX.Config (Config(..))
 import qualified Language.Haskell.Liquid.Misc       as Misc
+import           Language.Haskell.Liquid.Bare.Plugged.Foralls
 import qualified Language.Haskell.Liquid.Bare.Types as Bare
 import qualified Language.Haskell.Liquid.Bare.Misc  as Bare
 
@@ -56,16 +59,16 @@ import qualified Language.Haskell.Liquid.Bare.Misc  as Bare
 --   this module is responsible for plugging the holes we obviously cannot
 --   assume, as in e.g. L.H.L.Constraint.* that they do not appear.
 --------------------------------------------------------------------------------
-makePluggedSig :: Bool -> ModName -> F.TCEmb Ghc.TyCon -> TyConMap -> S.HashSet StableName
+makePluggedSig :: Config -> ModName -> F.TCEmb Ghc.TyCon -> TyConMap -> S.HashSet StableName
                -> Bare.PlugTV Ghc.Var -> LocSpecType
                -> LocSpecType
 
-makePluggedSig allowTC name embs tyi exports kx t
+makePluggedSig cfg name embs tyi exports kx t
   | Just x <- kxv = mkPlug x
   | otherwise     = t
   where
     kxv           = Bare.plugSrc kx
-    mkPlug x      = plugHoles allowTC kx embs tyi  r τ t
+    mkPlug x      = plugHoles cfg kx embs tyi  r τ t
       where
         τ         = Ghc.expandTypeSynonyms (Ghc.varType x)
         r         = maybeTrue x name exports
@@ -79,7 +82,7 @@ makePluggedSig allowTC name embs tyi exports kx t
 -- plugHoles _         = plugHolesOld
 
 plugHoles :: (Ghc.NamedThing a, PPrint a, Show a)
-          => Bool
+          => Config
           -> Bare.PlugTV a
           -> F.TCEmb Ghc.TyCon
           -> Bare.TyConMap
@@ -87,13 +90,13 @@ plugHoles :: (Ghc.NamedThing a, PPrint a, Show a)
           -> Ghc.Type
           -> LocSpecType
           -> LocSpecType
-plugHoles allowTC (Bare.HsTV x) a b = plugHolesOld allowTC a b x
-plugHoles allowTC (Bare.LqTV x) a b = plugHolesNew allowTC a b x
-plugHoles _ _                   _ _ = \_ _ t -> t
+plugHoles cfg (Bare.HsTV x) a b = plugHolesOld cfg a b x
+plugHoles cfg (Bare.LqTV x) a b = plugHolesNew cfg a b x
+plugHoles _   _             _ _ = \_ _ t -> t
 
 
-makePluggedDataCon :: Bool -> F.TCEmb Ghc.TyCon -> Bare.TyConMap -> Located DataConP -> Located DataConP
-makePluggedDataCon allowTC embs tyi ldcp
+makePluggedDataCon :: Config -> F.TCEmb Ghc.TyCon -> Bare.TyConMap -> Located DataConP -> Located DataConP
+makePluggedDataCon cfg@Config{typeclass = allowTC} embs tyi ldcp
   | mismatchFlds      = Ex.throw (err "fields") -- (err $  "fields:" <+> F.pprint (length dts) <+> " vs " <+> F.pprint ( dcArgs))
   | mismatchTyVars    = Ex.throw (err "type variables")
   | otherwise         = F.atLoc ldcp $ F.notracepp "makePluggedDataCon" $ dcp
@@ -103,7 +106,7 @@ makePluggedDataCon allowTC embs tyi ldcp
                           , dcpTyRes      = tRes
                           }
   where
-    (tArgs, tRes)     = plugMany allowTC  embs tyi ldcp (das, dts, dt) (dcVars, dcArgs, dcpTyRes dcp)
+    (tArgs, tRes)     = plugMany cfg  embs tyi ldcp (das, dts, dt) (dcVars, dcArgs, dcpTyRes dcp)
     (das, theta, originDts, dt) = {- F.notracepp ("makePluggedDC: " ++ F.showpp dc) $ -} Ghc.dataConSig dc
     consClassArgs     = if allowTC && isClassDc then filter (not . GM.isEmbeddedDictType) theta else []
     dts               = consClassArgs ++ originDts
@@ -144,18 +147,18 @@ makePluggedDataCon allowTC embs tyi ldcp
 --
 --   and not, forall b. a -> a -> Bool.
 
-plugMany :: Bool -> F.TCEmb Ghc.TyCon -> Bare.TyConMap
+plugMany :: Config -> F.TCEmb Ghc.TyCon -> Bare.TyConMap
          -> Located DataConP
          -> ([Ghc.Var], [Ghc.Type],             Ghc.Type)   -- ^ hs type
          -> ([RTyVar] , [(LHName, SpecType)], SpecType)   -- ^ lq type
          -> ([(LHName, SpecType)], SpecType)              -- ^ plugged lq type
-plugMany allowTC embs tyi ldcp (hsAs, hsArgs, hsRes) (lqAs, lqArgs, lqRes)
+plugMany cfg@Config{typeclass = allowTC} embs tyi ldcp (hsAs, hsArgs, hsRes) (lqAs, lqArgs, lqRes)
                      = F.notracepp msg (drop nTyVars (zip (map lookupLHName xs) ts), t)
   where
     lookupLHName s   = Mb.fromMaybe (panic (Just (GM.fSrcSpan ldcp)) $ "unexpected symbol: " ++ show s) $ lookup s lhNameMap
     lhNameMap        = [ (lhNameToUnqualifiedSymbol n, n) | n <- map fst lqArgs ]
     ((xs,_,ts,_), t) = bkArrow (val pT)
-    pT               = plugHoles allowTC (Bare.LqTV dcName) embs tyi (const killHoles) hsT (F.atLoc ldcp lqT)
+    pT               = plugHoles cfg (Bare.LqTV dcName) embs tyi (const killHoles) hsT (F.atLoc ldcp lqT)
     hsT              = foldr (Ghc.mkFunTy Ghc.FTF_T_T Ghc.ManyTy) hsRes hsArgs'
     lqT              = foldr (uncurry (rFun' (classRFInfo allowTC))) lqRes' lqArgs'
     -- Substitute the GHC type variables (hsAs) in lqRes with the corresponding
@@ -174,7 +177,7 @@ plugMany allowTC embs tyi ldcp (hsAs, hsArgs, hsRes) (lqAs, lqArgs, lqRes)
 
 plugHolesOld, plugHolesNew
   :: (Ghc.NamedThing a, PPrint a, Show a)
-  => Bool
+  => Config
   -> F.TCEmb Ghc.TyCon
   -> Bare.TyConMap
   -> a
@@ -184,14 +187,15 @@ plugHolesOld, plugHolesNew
   -> LocSpecType
 
 -- NOTE: this use of toType is safe as rt' is derived from t.
-plugHolesOld allowTC tce tyi xx f t0 zz@(Loc l l' st0)
+plugHolesOld cfg tce tyi xx f t0 zz@(Loc l l' st0)
     = Loc l l'
-    . mkArrow (zip (updateRTVar <$> αs') rs) ps' []
+    . plugTop plug αs specVars
+    . mkArrow [] ps' []
     . makeCls cs'
     -- Here `su` maps LH tyvars to GHC tyvars, so goPlug merges two types that
     -- both use GHC tyvars: binders inserted from the GHC side need no renaming,
-    -- hence [].
-    . goPlug tce tyi [] err f (subts su rt)
+    -- hence `id` in `plugForalls`.
+    . goPlug tce tyi plug err f rt
     . mapExprReft (\_ -> F.applyCoSub coSub)
     . subts su
     $ st
@@ -200,13 +204,14 @@ plugHolesOld allowTC tce tyi xx f t0 zz@(Loc l l' st0)
                           Left e  -> Ex.throw e
                           Right s -> Bare.vmap s
     su           = [(y, rTyVar x)               | (x, y) <- tyvsmap]
+    allowTC      = typeclass cfg
+    plug         = plugForalls cfg err (map swap su) id
     su'          = [(y, RVar (rTyVar x) NoReft) | (x, y) <- tyvsmap] :: [(RTyVar, RSort)]
     coSub        = M.fromList [(F.symbol y, F.FObj (F.symbol x)) | (y, x) <- su]
     ps'          = fmap (subts su') <$> ps
     cs'          = [(F.dummySymbol, RApp c ts [] mempty) | (c, ts) <- cs2 ]
-    (αs', rs)    = unzip αs
     (αs,_,cs2,rt) = bkUnivClass (F.notracepp "hs-spec" $ ofType (Ghc.expandTypeSynonyms t0) :: SpecType)
-    (_,ps,_ ,st) = bkUnivClass (F.notracepp "lq-spec" st0)
+    (specVars,ps,_,st) = bkUnivClass (F.notracepp "lq-spec" st0)
 
     makeCls cs t = foldr (uncurry (rFun' (classRFInfo allowTC))) t cs
     err hsT lqT  = ErrMismatch (GM.fSrcSpan zz) (pprint xx)
@@ -218,23 +223,24 @@ plugHolesOld allowTC tce tyi xx f t0 zz@(Loc l l' st0)
 
 
 
-plugHolesNew allowTC@False tce tyi xx f t0 zz@(Loc l l' st0)
+plugHolesNew cfg@Config{typeclass = False} tce tyi xx f t0 zz@(Loc l l' st0)
     = Loc l l'
-    . mkArrow (zip (updateRTVar <$> as'') rs) ps []
+    . plugTop plug as specVars
+    . mkArrow [] ps []
     . makeCls cs'
-    . goPlug tce tyi su err f rt'
+    . goPlug tce tyi plug err f rt'
     $ st
   where
+    allowTC      = typeclass cfg
+    plug         = plugForalls cfg err su (subRTVar su)
     rt'          = tx rt
-    as''         = subRTVar su <$> as'
-    (as',rs)     = unzip as
     cs'          = [ (F.dummySymbol, ct) | (c, t) <- tyCons, let ct = tx (RApp c t [] mempty) ]
     tx           = subts su
     su           = case Bare.runMapTyVars allowTC (toType False rt) st err of
                           Left e  -> Ex.throw e
                           Right s -> [ (rTyVar x, y) | (x, y) <- Bare.vmap s]
     (as,_,tyCons,rt) = bkUnivClass (ofType (Ghc.expandTypeSynonyms t0) :: SpecType)
-    (_,ps,_ ,st) = bkUnivClass st0
+    (specVars,ps,_,st) = bkUnivClass st0
 
     makeCls cs t = foldr (uncurry (rFun' (classRFInfo allowTC))) t cs
     err hsT lqT  = ErrMismatch (GM.fSrcSpan zz) (pprint xx)
@@ -245,23 +251,24 @@ plugHolesNew allowTC@False tce tyi xx f t0 zz@(Loc l l' st0)
                           (Ghc.getSrcSpan xx)
 
 
-plugHolesNew allowTC@True tce tyi a f t0 zz@(Loc l l' st0)
+plugHolesNew cfg@Config{typeclass = True} tce tyi a f t0 zz@(Loc l l' st0)
     = Loc l l'
-    . mkArrow (zip (updateRTVar <$> as'') rs) ps (if length cs > length cs' then cs else cs')
+    . plugTop plug as specVars
+    . mkArrow [] ps (if length cs > length cs' then cs else cs')
     -- . makeCls cs'
-    . goPlug tce tyi su err f rt'
+    . goPlug tce tyi plug err f rt'
     $ st
   where
+    allowTC      = typeclass cfg
+    plug         = plugForalls cfg err su (subRTVar su)
     rt'          = tx rt
-    as''         = subRTVar su <$> as'
-    (as',rs)     = unzip as
     -- cs'          = [ (F.dummySymbol, ct) | (c, t) <- cs, let ct = tx (RApp c t [] mempty) ]
     tx           = subts su
     su           = case Bare.runMapTyVars allowTC (toType False rt) st err of
                           Left e  -> Ex.throw e
                           Right s -> [ (rTyVar x, y) | (x, y) <- Bare.vmap s]
     (as,_,cs0,rt) = bkUnivClass' (ofType (Ghc.expandTypeSynonyms t0) :: SpecType)
-    (_,ps,cs0' ,st) = bkUnivClass' st0
+    (specVars,ps,cs0',st) = bkUnivClass' st0
     cs  = [ (x, classRFInfo allowTC, t, r) | (x,t,r)<-cs0]
     cs' = [ (x, classRFInfo allowTC, t, r) | (x,t,r)<-cs0']
 
@@ -275,9 +282,24 @@ plugHolesNew allowTC@True tce tyi a f t0 zz@(Loc l l' st0)
 subRTVar :: [(RTyVar, RTyVar)] -> SpecRTVar -> SpecRTVar
 subRTVar su a@(RTVar v i) = Mb.maybe a (`RTVar` i) (lookup v su)
 
-goPlug :: F.TCEmb Ghc.TyCon -> Bare.TyConMap -> [(RTyVar, RTyVar)] -> (Doc -> Doc -> Error) -> (SpecType -> RReft -> RReft) -> SpecType -> SpecType
-       -> SpecType
-goPlug tce tyi su err f = go
+data ForallMode = Legacy (SpecRTVar -> SpecRTVar) | Scoped (PlugForalls SpecType)
+
+plugForalls :: Config -> (Doc -> Doc -> Error) -> [(RTyVar, RTyVar)] -> (SpecRTVar -> SpecRTVar) -> ForallMode
+plugForalls cfg err su rename
+  | typeToLogic cfg = Scoped plug
+  | otherwise       = Legacy rename
+  where
+    plug position hs src body = case matchForalls su rename position hs src body of
+      Left (names, x) -> Ex.throw (err (pprint names) (text "Unmatched quantified type variable" <+> pprint x))
+      Right t         -> t
+
+plugTop :: ForallMode -> [(SpecRTVar, RReft)] -> [(SpecRTVar, RReft)] -> SpecType -> SpecType
+plugTop (Scoped plug) hs src = plug TopLevel hs src
+plugTop (Legacy rename) hs _ = mkUnivs (map (Bifunctor.first (updateRTVar . rename)) hs) []
+
+goPlug :: F.TCEmb Ghc.TyCon -> Bare.TyConMap -> ForallMode -> (Doc -> Doc -> Error)
+       -> (SpecType -> RReft -> RReft) -> SpecType -> SpecType -> SpecType
+goPlug tce tyi foralls err f = go
   where
     go st (RHole r) = mapRBase (const (f st r)) (addHoles t')
       where
@@ -291,10 +313,11 @@ goPlug tce tyi su err f = go
 
     go (RVar _ _)       v@(RVar _ _)       = v
     go (RFun _ _ i o _) (RFun x ii i' o' r)               = RFun x ii    (go i i')   (go o o') r
+    go ht@RAllT{}       lt | Scoped plug <- foralls = plugNestedForalls plug go ht lt
     go (RAllT _ t _)    (RAllT a t' r)     = RAllT a    (go t t') r
     -- Binder comes from the GHC type but the body uses LH tyvars. Rename it via
     -- `su` or it binds nothing (Issue #2727).
-    go (RAllT a t r)    t'                 = RAllT (subRTVar su a) (go t t') r
+    go (RAllT a t r)    t' | Legacy rename <- foralls = RAllT (rename a) (go t t') r
     go t                (RAllP p t')       = RAllP p    (go t t')
     go t                (REx b x t')       = REx b x    (go t t')
     go t                (RRTy e r o t')    = RRTy e r o (go t t')

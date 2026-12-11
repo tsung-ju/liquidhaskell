@@ -111,6 +111,7 @@ data CGEnv = CGE
   , cerr   :: !(Maybe (TError SpecType))             -- ^ error that should be reported at the user
   , cgInfo :: !TargetInfo                            -- ^ top-level TargetInfo
   , cgVar  :: !(Maybe Var)                           -- ^ top level function being checked
+  , typeBinders :: !(S.HashSet RTyVar)               -- ^ Structural type variables bound in this constraint
   } -- deriving (Data, Typeable)
 
 instance HasConfig CGEnv where
@@ -201,12 +202,19 @@ instance PPrint WfC where
 --------------------------------------------------------------------------------
 -- | Generation: Types ---------------------------------------------------------
 --------------------------------------------------------------------------------
+-- Deduplicate equations only within the same function and scope. Two
+-- variables with the same name can have different Fixpoint BindIds.
+type TypeFacts = M.HashMap (Maybe Var, [F.BindId], F.Expr) SrcSpan
+
 data CGInfo = CGInfo
   { fEnv          :: !(F.SEnv F.Sort)                    -- ^ top-level fixpoint env
   , hsCs          :: ![SubC]                             -- ^ subtyping constraints over RType
   , hsWfs         :: ![WfC]                              -- ^ wellformedness constraints over RType
   , fixCs         :: ![FixSubC]                          -- ^ subtyping over Sort (post-splitting)
   , fixWfs        :: ![FixWfC]                           -- ^ wellformedness constraints over Sort (post-splitting)
+  , pendingEvidence :: ![(F.BindId, CGEnv, Coercion)]  -- ^ Evidence and the scope in which it holds
+  , usedTypeSymbols :: !(S.HashSet F.Symbol)              -- ^ Sorts and built-in reductions used to encode types
+  , typeFacts     :: !TypeFacts                          -- ^ Type equations available to each binding
   , freshIndex    :: !Integer                            -- ^ counter for generating fresh KVars
   , binds         :: !FixBindEnv                         -- ^ set of environment binders
   , localRewrites :: !F.LocalRewritesEnv                 -- ^ set of local rewrites
@@ -440,7 +448,7 @@ instance NFData RInv where
   rnf (RInv x y z) = rnf x `seq` rnf y `seq` rnf z
 
 instance NFData CGEnv where
-  rnf (CGE x1 _ _ x4 x5 x55 x6 x7 x8 x9 _ _ _ x10 _ _ _ _ _ _ _ _ _ _)
+  rnf (CGE x1 _ _ x4 x5 x55 x6 x7 x8 x9 _ _ _ x10 _ _ _ _ _ _ _ _ _ _ _)
     = x1 `seq` rnf x5
          `seq` rnf x55
          `seq` rnf x6

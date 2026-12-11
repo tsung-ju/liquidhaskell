@@ -9,6 +9,7 @@
 module Language.Haskell.Liquid.Parse
   ( hsSpecificationP
   , parseSpecComments
+  , parseSpecCommentsWith
   , singleSpecP
   , BPspec (..)
   , parseTest'
@@ -49,6 +50,8 @@ import           Language.Haskell.Liquid.Types.RTypeOp
 import           Language.Haskell.Liquid.Types.Specs
 import           Language.Haskell.Liquid.Types.Types
 import           Language.Haskell.Liquid.Types.Variance
+import           Language.Haskell.Liquid.UX.Config      (Config(typeToLogic))
+import           Language.Haskell.Liquid.UX.CmdLine     (defConfig)
 import qualified Language.Haskell.Liquid.Misc           as Misc
 import qualified Language.Haskell.Liquid.Measure        as Measure
 import           Language.Haskell.Liquid.Parse.Expr
@@ -63,7 +66,10 @@ hsSpecificationP modName specs = (ModName SrcImport modName, mkSpec specs)
 
 -- | Parse comments in .hs and .lhs files
 parseSpecComments :: [(SourcePos, String)] -> Either [Error] [BPspec]
-parseSpecComments specComments =
+parseSpecComments = parseSpecCommentsWith defConfig
+
+parseSpecCommentsWith :: Config -> [(SourcePos, String)] -> Either [Error] [BPspec]
+parseSpecCommentsWith cfg specComments =
   case go ([], []) initPStateWithList specComments of
     ([], specs) ->
       Right specs
@@ -79,7 +85,7 @@ parseSpecComments specComments =
     go (errors, specs) pstate ((pos, specComment):xs)
       = -- 'specP' parses a single spec comment, i.e., a single LH directive
         -- we allow a "block" of specs now
-        case parseWithError pstate (block specP) pos specComment of
+        case parseWithError pstate (block (specP cfg)) pos specComment of
           Left err'       -> go (parseErrorBundleToErrors err' ++ errors, specs) pstate xs
           Right (st,spec) -> go (errors,spec ++ specs) st xs
 
@@ -93,7 +99,7 @@ initPStateWithList
 -------------------------------------------------------------------------------
 singleSpecP :: SourcePos -> String -> Either (ParseErrorBundle String Void) BPspec
 -------------------------------------------------------------------------------
-singleSpecP pos = mapRight snd . parseWithError initPStateWithList specP pos
+singleSpecP pos = mapRight snd . parseWithError initPStateWithList (specP defConfig) pos
 
 mapRight :: (a -> b) -> Either l a -> Either l b
 mapRight f (Right x) = Right $ f x
@@ -927,6 +933,7 @@ data BPspec
   | Varia   (Located LHName, [Variance])                  -- ^ 'variance' annotations, marking type constructor params as co-, contra-, or in-variant
   | DSize   ([LocBareTypeParsed], LocSymbol)              -- ^ 'data size' annotations, generating fancy termination metric
   | BFix    ()                                            -- ^ fixity annotation
+  | Family  (Located LHName) FamilyDirective              -- ^ 'reflect family' or 'define family'
   | Define  (Located LHName, ([Symbol], ExprV LocSymbol)) -- ^ 'define' annotation for specifying logic aliases
   deriving (Data)
 
@@ -1030,6 +1037,10 @@ ppPspec k (DSize   (ds, ss))
   = "data size" <+> splice " " (pprintTidy k <$> map (fmap parsedToBareType) ds) <+> pprintTidy k (val ss)
 ppPspec _ (BFix    _)           --
   = "fixity"
+ppPspec k (Family lx ReflectFamily) = "reflect family" <+> pprintTidy k (val lx)
+ppPspec k (Family lx (DefineFamily xs body)) =
+  "define family" <+> pprintTidy k (val lx) <+> PJ.hsep (map (pprintTidy k) xs)
+    <+> "=" <+> pprintTidy k body
 ppPspec k (Define  (lx, (ys, e)))
   = "define" <+> pprintTidy k (val lx) <+> " " <+> pprintTidy k ys <+> "=" <+> pprintTidy k e
 ppPspec k (Relational (lxl, lxr, tl, tr, q, p))
@@ -1132,13 +1143,15 @@ mkSpec xs = Measure.Spec
   , Measure.ignores    = S.fromList [s | Ignore s <- xs]
   , Measure.autosize   = S.fromList [s | ASize  s <- xs]
   , Measure.axeqs      = []
+  , Measure.scopedTypeBinders = False
+  , Measure.familyDirectives = [(s, d) | Family s d <- xs]
   , Measure.defines    = [ toLMapV d | Define d <- xs]
   , Measure.usedDataCons = mempty
   }
 
 -- | Parse a single top level liquid specification
-specP :: Parser BPspec
-specP
+specP :: Config -> Parser BPspec
+specP cfg
   = fallbackSpecP "assume" ((reserved "reflect" >> fmap AssmReflect assmReflectBindP)
         <|> (reserved "relational" >>  fmap AssmRel relationalP)
         <|>                            fmap Assm   tyBindLHNameP  )
@@ -1147,12 +1160,12 @@ specP
 
     -- TODO: These next two are synonyms, kill one
     <|> fallbackSpecP "axiomatize"  (fmap Reflect locBinderLHNameP)
-    <|> fallbackSpecP "reflect"     (fmap Reflect locBinderLHNameP)
+    <|> fallbackSpecP "reflect"     (withFamily familyReflectP (fmap Reflect locBinderLHNameP))
     <|> fallbackSpecP "stratified"  (fmap Stratified tyConThisModuleBindLHNameP)
     <|> (reserved "private-reflect" >> fmap PrivateReflect axiomP  )
     <|> (reserved "opaque-reflect" >> fmap OpaqueReflect locBinderLHNameP  )
 
-    <|> fallbackSpecP "define"  logDefineP
+    <|> fallbackSpecP "define"  (withFamily familyDefineP logDefineP)
     <|> fallbackSpecP "measure" hmeasureP
 
     <|> (reserved "infixl"        >> fmap BFix    infixlP  )
@@ -1197,6 +1210,10 @@ specP
     <|> (reserved "liquid"        >> fmap Pragma pragmaP   )
     <|> {- DEFAULT -}                fmap Asrts  tyBindsP
     <?> "specP"
+  where
+    withFamily family term
+      | typeToLogic cfg = family <|> term
+      | otherwise       = term
 
 -- | Try the given parser on the tail after matching the reserved word, and if
 -- it fails fall back to parsing it as a haskell signature for a function with
@@ -1330,6 +1347,23 @@ rtAliasP f nameP bodyP
        body <- bodyP
        let (tArgs, vArgs) = partition (isSmall . headSym) args
        return $ RTA lname (f <$> tArgs) vArgs body
+
+familyNameP :: Parser (Located LHName)
+familyNameP = try $ reserved "family" *> located
+  (makeUnresolvedLHName (LHTcName LHAnyModuleNameF) <$> (upperIdP <|> parens infixBinderIdP))
+
+familyReflectP :: Parser BPspec
+familyReflectP = do
+  name <- familyNameP
+  return (Family name ReflectFamily)
+
+familyDefineP :: Parser BPspec
+familyDefineP = do
+  name <- familyNameP
+  args <- many locSymbolP
+  reservedOp "="
+  body <- rawBodyP <|> E <$> exprP
+  return (Family name (DefineFamily (val <$> args) (val <$> body)))
 
 logDefineP :: Parser BPspec
 logDefineP =

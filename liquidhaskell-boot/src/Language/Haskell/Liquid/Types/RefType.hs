@@ -47,7 +47,7 @@ module Language.Haskell.Liquid.Types.RefType (
 
   -- * RType constructors
   , ofType, toType, bareOfType
-  , bTyVar, rTyVar, rVar, rApp, gApp, rEx
+  , bTyVar, rTyVar, rTVar, rVar, rApp, gApp, rEx
   , symbolRTyVar, bareRTyVar
   , tyConBTyCon
   , pdVarReft
@@ -56,6 +56,7 @@ module Language.Haskell.Liquid.Types.RefType (
   , subts, subvPredicate, subvUReft
   , subsTyVarMeet, subsTyVarMeet', subsTyVarNoMeet
   , subsTyVarsNoMeet, subsTyVarsMeet
+  , alignTypeBinders, typeScope, instantiateForallWith, instantiateTyVar
 
   -- * Destructors
   , addTyConInfo
@@ -97,7 +98,7 @@ module Language.Haskell.Liquid.Types.RefType (
 -- import           GHC.Stack
 import Prelude hiding (error)
 -- import qualified Prelude
-import           Data.Maybe               (fromMaybe, isJust)
+import           Data.Maybe               (catMaybes, fromMaybe, isJust)
 import           Data.Monoid              (First(..))
 import           Data.Hashable
 import qualified Data.HashMap.Strict  as M
@@ -136,6 +137,9 @@ import           Liquid.GHC.API        as Ghc hiding ( Expr, get
                                                                       , text
                                                                       )
 import           Language.Haskell.Liquid.GHC.TypeRep () -- Eq Type instance
+import qualified GHC.Core.TyCo.FVs as Ghc
+import qualified GHC.Types.Var.Env as Ghc
+import qualified GHC.Types.Var.Set as Ghc
 
 
 
@@ -205,6 +209,7 @@ instance ( SubsTy tv (RTypeBV v v c tv (NoReftB v)) (RTypeBV v v c tv (NoReftB v
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) c
          , OkRTBV v v c tv r
          , FreeVar c tv
+         , SubsTy tv (RTypeBV v v c tv (NoReftB v)) Expr
          , Subable r
          , F.Variable r ~ v
          , ReftBind r ~ v
@@ -224,6 +229,7 @@ instance ( SubsTy tv (RTypeBV v v c tv (NoReftB v)) (RTypeBV v v c tv (NoReftB v
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) c
          , OkRTBV v v c tv r
          , FreeVar c tv
+         , SubsTy tv (RTypeBV v v c tv (NoReftB v)) Expr
          , Subable r
          , F.Variable r ~ v
          , ReftBind r ~ v
@@ -247,6 +253,7 @@ instance ( SubsTy tv (RTypeBV v v c tv (NoReftB v)) c
          , IsReft r
          , Meet r
          , FreeVar c tv
+         , SubsTy tv (RTypeBV v v c tv (NoReftB v)) Expr
          , Subable r
          , F.Refreshable v
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) r
@@ -275,6 +282,7 @@ instance ( SubsTy tv (RTypeBV v v c tv (NoReftB v)) c
          , IsReft r
          , Meet r
          , FreeVar c tv
+         , SubsTy tv (RTypeBV v v c tv (NoReftB v)) Expr
          , Subable r
          , F.Refreshable v
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) r
@@ -293,6 +301,7 @@ instance ( SubsTy tv (RTypeBV v v c tv (NoReftB v)) c
          , IsReft r
          , Meet r
          , FreeVar c tv
+         , SubsTy tv (RTypeBV v v c tv (NoReftB v)) Expr
          , Subable r
          , F.Refreshable v
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) r
@@ -314,17 +323,37 @@ instance Fixpoint String where
 instance Fixpoint Class where
   toFix = text . GM.showPpr
 
+class F.Symbolic v => FreshTypeVar v where
+  freshTypeVar :: S.HashSet v -> S.HashSet Symbol -> v -> v
+  kindVariables :: v -> [v]
+
+instance FreshTypeVar RTyVar where
+  freshTypeVar scope names (RTV v) = choose (Ghc.mkInScopeSet (Ghc.mkVarSet [w | RTV w <- S.toList scope]))
+    where
+      choose used
+        | symbol w `S.member` names = choose (Ghc.extendInScopeSet used w)
+        | otherwise = RTV w
+        where w = Ghc.uniqAway used v
+  kindVariables (RTV v) = map RTV (Ghc.tyCoVarsOfTypeList (tyVarKind v))
+
+instance FreshTypeVar BTyVar where
+  freshTypeVar scope names (BTV x) = BTV (snd (F.freshInNS (val x) (names <> S.map F.symbol scope)) <$ x)
+  kindVariables _ = []
+
 -- MOVE TO TYPES
-class FreeVar a v where
+class FreshTypeVar v => FreeVar a v where
   freeVars :: a -> [v]
+  tyConPredicates :: a -> [PVar (RType a v NoReft)]
 
 -- MOVE TO TYPES
 instance FreeVar RTyCon RTyVar where
   freeVars = (RTV <$>) . GM.tyConTyVarsDef . rtc_tc
+  tyConPredicates = rTyConPVs
 
 -- MOVE TO TYPES
 instance FreeVar BTyCon BTyVar where
   freeVars _ = []
+  tyConPredicates _ = []
 
 -- Eq Instances ------------------------------------------------------
 
@@ -429,17 +458,17 @@ kindToBRType :: IsReft r => Type -> BRType r
 kindToBRType = kindToRType_ bareOfType
 
 kindToRType_ :: (Type -> z) -> Type -> z
-kindToRType_ ofType'       = ofType' . go
-  where
-    go t
-     | t == typeSymbolKind = stringTy
-     | t == naturalTy      = intTy
-     | otherwise           = t
+kindToRType_ ofType' k = ofType' (fromMaybe k (valueType k))
 
 isValKind :: Kind -> Bool
-isValKind x0 =
-    let x = expandTypeSynonyms x0
-     in x == naturalTy || x == typeSymbolKind
+isValKind = isJust . valueType
+
+-- A synonym must introduce the same binder and sort as its expansion.
+valueType :: Kind -> Maybe Type
+valueType k
+  | k `Ghc.eqType` typeSymbolKind = Just stringTy
+  | k `Ghc.eqType` naturalTy      = Just intTy
+  | otherwise                   = Nothing
 
 bTyVar :: LocSymbol -> BTyVar
 bTyVar      = BTV
@@ -535,6 +564,7 @@ strengthenRefTypeGen, strengthenRefType ::
          , Meet r
          , F.Refreshable v
          , FreeVar c tv
+         , SubsTy tv (RTypeBV v v c tv (NoReftB v)) Expr
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) (RTypeBV v v c tv (NoReftB v))
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) c
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) r
@@ -552,6 +582,7 @@ strengthenRefType_ ::
          , Meet r
          , F.Refreshable v
          , FreeVar c tv
+         , SubsTy tv (RTypeBV v v c tv (NoReftB v)) Expr
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) (RTypeBV v v c tv (NoReftB v))
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) c
          , SubsTy tv (RTypeBV v v c tv (NoReftB v)) r
@@ -598,14 +629,20 @@ _meetable :: (OkRTBV b v c tv r) => RTypeBV b v c tv r -> RTypeBV b v c tv r -> 
 _meetable t1 t2 = toRSort t1 == toRSort t2
 
 strengthenRefType_ f (RAllT a1 t1 r1) (RAllT a2 t2 r2)
-  = RAllT a1 (strengthenRefType_ f t1 (subsTyVarMeet (ty_var_value a2, toRSort t, t) t2)) (r1 `meet` r2)
-  where t = RVar (ty_var_value a1) trueReft
+  = RAllT a (strengthenRefType_ f l r) (r1 `meet` r2)
+  where
+    binder = case ty_var_info a1 of
+      RTVNoInfo p -> setRtvPol (a2 { ty_var_value = ty_var_value a1 }) p
+      RTVInfo{}   -> a1
+    (a, l, r) = alignForallBodies binder (Just a1, t1) (Just a2, t2)
 
 strengthenRefType_ f (RAllT a t1 r1) t2
-  = RAllT a (strengthenRefType_ f t1 t2) r1
+  = RAllT a' (strengthenRefType_ f l r) r1
+  where (a', l, r) = alignForallBodies a (Just a, t1) (Nothing, t2)
 
 strengthenRefType_ f t1 (RAllT a t2 r2)
-  = RAllT a (strengthenRefType_ f t1 t2) r2
+  = RAllT a' (strengthenRefType_ f l r) r2
+  where (a', l, r) = alignForallBodies a (Nothing, t1) (Just a, t2)
 
 strengthenRefType_ f (RAllP p1 t1) (RAllP _ t2)
   = RAllP p1 $ strengthenRefType_ f t1 t2
@@ -640,6 +677,53 @@ strengthenRefType_ _ (RVar v1 r1)  (RVar v2 r2) | v1 == v2
   = RVar v1 (r1 `meet` r2)
 strengthenRefType_ f t1 t2
   = f t1 t2
+
+-- The merged forall scopes over both bodies. A name bound on one side
+-- can be free on the other, including when just one type has a forall.
+alignForallBodies :: (TySubst Symbol Symbol c tv r, Subable r, Variable r ~ Symbol,
+                      ReftBind r ~ Symbol, ReftVar r ~ Symbol)
+                  => RTVar Symbol Symbol c tv
+                  -> (Maybe (RTVar Symbol Symbol c tv), RType c tv r)
+                  -> (Maybe (RTVar Symbol Symbol c tv), RType c tv r)
+                  -> (RTVar Symbol Symbol c tv, RType c tv r, RType c tv r)
+alignForallBodies binder (leftBinder, left) (rightBinder, right) =
+    case rTVarName binder of
+      Nothing -> (binder', l, r)
+      Just preferred
+        | x == Just preferred && y == x -> (binder', l, r)
+        | otherwise ->
+            let free n t = maybe id S.delete n (F.syms t)
+                (_, z) = F.freshInNS preferred (free x l `S.union` free y r)
+                rename (Just n) t | n /= z = F.subst1 t (n, F.EVar z)
+                rename _ t = t
+            in (setRTVarName z binder', rename x l, rename y r)
+  where
+    x = leftBinder >>= rTVarName
+    y = rightBinder >>= rTVarName
+    binder' = binder { ty_var_value = v }
+    (v, l, r) = alignTypeBinders mempty (ty_var_value binder)
+                  (ty_var_value <$> leftBinder, left) (ty_var_value <$> rightBinder, right)
+
+-- | Give the bound occurrences on both sides a common identity. A missing
+-- binder means that every occurrence on that side belongs to the outer scope.
+-- A binder's own kind and refinement are outside its body.
+alignTypeBinders :: TySubst b v c tv r
+                 => TypeScope tv -> tv
+                 -> (Maybe tv, RTypeBV b v c tv r) -> (Maybe tv, RTypeBV b v c tv r)
+                 -> (tv, RTypeBV b v c tv r, RTypeBV b v c tv r)
+alignTypeBinders outer preferred (a, l) (b, r) = (z, rename a l, rename b r)
+  where
+    ls = typeScope l
+    rs = typeScope r
+    z | inTypeScope preferred outer
+        || (a /= Just preferred && inTypeScope preferred ls)
+        || (b /= Just preferred && inTypeScope preferred rs) =
+          let (vs, names) = outer <> ls <> rs
+              used = S.fromList (preferred : kindVariables preferred ++ catMaybes [a, b]) <> vs
+          in freshTypeVar used names preferred
+      | otherwise = preferred
+    rename (Just v) t | v /= z = subsTyVarMeet' (v, RVar z trueReft) t
+    rename _ t = t
 
 meets :: (Meet r) => [r] -> [r] -> [r]
 meets [] rs                 = rs
@@ -902,57 +986,74 @@ tyClasses t               = panic Nothing ("RefType.tyClasses cannot handle" ++ 
 -- TODO: Rewrite subsTyvars with Traversable
 --------------------------------------------------------------------------------
 
+type TySubst b v c tv r =
+  ( Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r
+  , FreeVar c tv
+  , SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c
+  , SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r
+  , SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v))
+  , SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv
+  , SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv)
+  , SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (ExprBV b v)
+  )
+
 subsTyVarsMeet
-  :: (Eq tv, Foldable t, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+  :: (Foldable t, TySubst b v c tv r)
   => t (tv, RTypeBV b v c tv (NoReftBV b v), RTypeBV b v c tv r) -> RTypeBV b v c tv r -> RTypeBV b v c tv r
 subsTyVarsMeet        = subsTyVars True
 
 subsTyVarsNoMeet
-  :: (Eq tv, Foldable t, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+  :: (Foldable t, TySubst b v c tv r)
   => t (tv, RTypeBV b v c tv (NoReftBV b v), RTypeBV b v c tv r) -> RTypeBV b v c tv r -> RTypeBV b v c tv r
 subsTyVarsNoMeet      = subsTyVars False
 
 subsTyVarNoMeet
-  :: (Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+  :: TySubst b v c tv r
   => (tv, RTypeBV b v c tv (NoReftBV b v), RTypeBV b v c tv r) -> RTypeBV b v c tv r -> RTypeBV b v c tv r
 subsTyVarNoMeet       = subsTyVar False
 
 subsTyVarMeet
-  :: (Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+  :: TySubst b v c tv r
   => (tv, RTypeBV b v c tv (NoReftBV b v), RTypeBV b v c tv r) -> RTypeBV b v c tv r -> RTypeBV b v c tv r
 subsTyVarMeet         = subsTyVar True
 
 subsTyVarMeet'
-  :: (Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+  :: TySubst b v c tv r
   => (tv, RTypeBV b v c tv r) -> RTypeBV b v c tv r -> RTypeBV b v c tv r
 subsTyVarMeet' (α, t) = subsTyVarMeet (α, toRSort t, t)
 
+-- | A quantified variable can occur both in types and in refinements.
+-- Substitute its logical name before inserting the type argument, so free
+-- occurrences of that name in the argument remain free.
+instantiateForallWith :: Monad m => SpecRTVar -> (SpecType, F.Sort) -> m F.Expr -> SpecType -> m SpecType
+instantiateForallWith binder (arg, sort) logicalArg body = do
+  bindings <- case rTVarName binder of
+    Just x | x `S.member` bodyNames -> do
+      e <- logicalArg
+      pure [(x, e)]
+    _ -> pure []
+  let su = F.mkSubst bindings
+      opened | S.null argNames && null bindings = body
+             | otherwise = F.substr (S.unions [argNames, bodyNames, F.substSymbolsSet su]) su body
+  pure (instantiateTyVar (ty_var_value binder) arg sort opened)
+  where
+    argNames = F.syms arg
+    bodyNames = F.syms body
+
+--------------------------------------------------------------------------------
+-- | With GADTs and reflection, refinements can contain type variables,
+--   as 'coercions' (see ucsd-progsys/#1424). At application sites, we
+--   must also substitute those from the refinements (not just the types).
+--      https://github.com/ucsd-progsys/liquidhaskell/issues/1424
+--
+--   see: tests/ple/{pos,neg}/T1424.hs
+--
+--------------------------------------------------------------------------------
+instantiateTyVar :: RTyVar -> SpecType -> Sort -> SpecType -> SpecType
+instantiateTyVar a t sort = subsFree (Just sort) True S.empty (a, toRSort t, t)
+
 subsTyVars
-  :: (Eq tv, Foldable t, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+  :: (Foldable t, TySubst b v c tv r)
   => Bool
   -> t (tv, RTypeBV b v c tv (NoReftBV b v), RTypeBV b v c tv r)
   -> RTypeBV b v c tv r
@@ -960,77 +1061,107 @@ subsTyVars
 subsTyVars meet' ats t = foldl' (flip (subsTyVar meet')) t ats
 
 subsTyVar
-  :: (Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+  :: TySubst b v c tv r
   => Bool
   -> (tv, RTypeBV b v c tv (NoReftBV b v), RTypeBV b v c tv r)
   -> RTypeBV b v c tv r
   -> RTypeBV b v c tv r
-subsTyVar meet'        = subsFree meet' S.empty
+subsTyVar meet'        = subsFree Nothing meet' S.empty
 
 subsFree
-  :: (Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv)
-     )
-  => Bool
+  :: forall b v c tv r. TySubst b v c tv r
+  => Maybe Sort
+  -> Bool
   -> S.HashSet tv
   -> (tv, RTypeBV b v c tv (NoReftBV b v), RTypeBV b v c tv r)
   -> RTypeBV b v c tv r
   -> RTypeBV b v c tv r
-subsFree m s z@(α, τ,_) (RAllP π t)
-  = RAllP (subt (α, τ) π) (subsFree m s z t)
-subsFree m s z@(a, τ, _) (RAllT α t r)
-  -- subt inside the type variable instantiates the kind of the variable
-  = RAllT (subt (a, τ) α) (subsFree m (ty_var_value α `S.insert` s) z t) (subt (a, τ) r)
-subsFree m s z@(α, τ, _) (RFun x i t t' r)
-  = RFun x i (subsFree m s z t) (subsFree m s z t') (subt (α, τ) r)
-subsFree m s z@(α, τ, _) (RApp c ts rs r)
-  = RApp c' (subsFree m s z <$> ts) (subsFreeRef m s z <$> rs) (subt (α, τ) r)
-    where z' = (α, τ) -- UNIFY: why instantiating INSIDE parameters?
-          c' = if α `S.member` s then c else subt z' c
-subsFree meet' s (α', τ, t') (RVar α r)
-  | α == α' && not (α `S.member` s)
-  = if meet' then t' `strengthen` subt (α, τ) r else t'
-  | otherwise
-  = RVar (subt (α', τ) α) r
-subsFree m s z (REx x t t')
-  = REx x (subsFree m s z t) (subsFree m s z t')
-subsFree m s z@(α, τ, _) (RAppTy t t' r)
-  = subsFreeRAppTy m s (subsFree m s z t) (subsFree m s z t') (subt (α, τ) r)
-subsFree _ _ _ t@(RExprArg _)
-  = t
-subsFree m s z@(α, τ, _) (RRTy e r o t)
-  = RRTy (fmap (subsFree m s z) <$> e) (subt (α, τ) r) o (subsFree m s z t)
-subsFree _ _ (α, τ, _) (RHole r)
-  = RHole (subt (α, τ) r)
+subsFree sort doMeet bound (a, ty, arg) = go
+  where
+    replace :: SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) x => x -> x
+    replace = subtWithSort sort (a, ty)
+    argumentScope = typeScope arg <> typeScope ty <> (mempty, foldMap F.sortSymbols sort)
+    go (RAllT formal body r)
+      | v == a = RAllT formal' body (replace r)
+      | inTypeScope v argumentScope =
+          let (vs, names) = argumentScope <> typeScope body
+              used = S.fromList (a : v : kindVariables v) <> bound <> vs
+              w = freshTypeVar used names v
+              body' = subsTyVarMeet' (v, RVar w trueReft) body
+          in RAllT (formal' { ty_var_value = replace w }) (under w body') (replace r)
+      | otherwise = RAllT formal' (under v body) (replace r)
+      where
+        -- subt inside the type variable instantiates the kind of the variable
+        formal' = replace formal
+        v = ty_var_value formal
+        under w = subsFree sort doMeet (S.insert w bound) (a, ty, arg)
+    go (RVar v r)
+      | v == a && not (S.member v bound) = if doMeet then arg `strengthen` replace r else arg
+      | otherwise = RVar (replace v) (replace r)
+    go (RAllP p t) = RAllP (replace p) (go t)
+    go (RFun x i t t' r) = RFun x i (go t) (go t') (replace r)
+    go (RApp c ts rs r) = RApp c' (go <$> ts) (inProp <$> rs) (replace r)
+      where
+        -- UNIFY: why instantiating INSIDE parameters?
+        c' | S.member a bound = c
+           | otherwise = replace c
+        inProp (RProp ss t) = RProp (map (fmap replace) ss)
+                                (subsFree sort doMeet bound (a, ty, fmap top arg) t)
+    go (REx x t t') = REx x (go t) (go t')
+    go (RAppTy t t' r) = subsFreeRAppTy doMeet bound (go t) (go t') (replace r)
+    go (RExprArg e) = RExprArg (replace <$> e)
+    go (RRTy env r o t) = RRTy (map (fmap go) env) (replace r) o (go t)
+    go (RHole r) = RHole (replace r)
+
+-- A type variable can occur only in an SMT sort annotation. Collect those
+-- names separately because their symbols cannot recover the GHC Uniques.
+type TypeScope tv = (S.HashSet tv, S.HashSet Symbol)
+
+inTypeScope :: (Hashable tv, F.Symbolic tv) => tv -> TypeScope tv -> Bool
+inTypeScope v (vs, names) = v `S.member` vs || symbol v `S.member` names
+
+typeScope :: forall b v c tv r. (FreeVar c tv, Hashable tv, Binder b, IsReft r)
+          => RTypeBV b v c tv r -> TypeScope tv
+typeScope = go
+  where
+    vars x = (S.fromList (x : kindVariables x), mempty)
+    inExpr e = (mempty, exprSortNames e)
+    ref r = case toUReft r of
+      MkUReft (Reft (_, e)) (Pr ps) -> inExpr e <> foldMap (foldMap (inExpr . thd3) . pargs) ps
+    go :: (Binder b', IsReft s) => RTypeBV b' v' c tv s -> TypeScope tv
+    go (RVar x r) = vars x <> ref r
+    go (RAllT a t r) = (S.delete v vs, S.delete (symbol v) names)
+                     <> (S.fromList (kindVariables v), mempty) <> kind <> ref r
+      where
+        v = ty_var_value a
+        (vs, names) = go t
+        kind = case ty_var_info a of
+          RTVInfo{rtv_kind = k} -> go k
+          RTVNoInfo{}           -> mempty
+    go (RFun _ _ t u r) = go t <> go u <> ref r
+    go (RAllP p t) = predicate p <> go t
+    go (RApp c ts ps r) = foldMap predicate (tyConPredicates c) <> foldMap go ts <> foldMap inProp ps <> ref r
+      where inProp (RProp xs t) = foldMap (go . snd) xs <> go t
+    go (REx _ t u) = go t <> go u
+    go (RAppTy t u r) = go t <> go u <> ref r
+    go (RRTy xs r _ t) = foldMap (go . snd) xs <> ref r <> go t
+    go (RExprArg e) = inExpr (val e)
+    go (RHole r) = ref r
+    predicate :: Binder b' => PVarBV b' v' (RTypeBV b' v' c tv (NoReftBV b' v')) -> TypeScope tv
+    predicate p = go (ptype p) <> foldMap (\(k, _, e) -> go k <> inExpr e) (pargs p)
 
 subsFrees
-  :: (Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+  :: TySubst b v c tv r
   => Bool
   -> S.HashSet tv
   -> [(tv, RTypeBV b v c tv (NoReftBV b v), RTypeBV b v c tv r)]
   -> RTypeBV b v c tv r
   -> RTypeBV b v c tv r
-subsFrees m s zs t = foldl' (flip (subsFree m s)) t zs
+subsFrees m s zs t = foldl' (flip (subsFree Nothing m s)) t zs
 
 -- GHC INVARIANT: RApp is Type Application to something other than TYCon
 subsFreeRAppTy
-  :: (Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)),
-      FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+  :: TySubst b v c tv r
   => Bool
   -> S.HashSet tv
   -> RTypeBV b v c tv r
@@ -1049,11 +1180,7 @@ subsFreeRAppTy _ _ t t' r'
 --    parameters come from the "levity polymorphism" changes in GHC 8.6 (?)
 --    See [NOTE:Levity-Polymorphism]
 
-mkRApp :: (Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
+mkRApp :: TySubst b v c tv r
   => Bool
   -> S.HashSet tv
   -> c
@@ -1117,23 +1244,6 @@ refAppTyToFun r
   | isTauto r = r
   | otherwise = panic Nothing "RefType.refAppTyToFun"
 
-subsFreeRef
-  :: (Eq tv, Hashable tv, IsReft r, Eq (ReftVar r), TyConable c, Binder b, Meet r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) c, SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) r,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTypeBV b v c tv (NoReftBV b v)), FreeVar c tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) tv,
-      SubsTy tv (RTypeBV b v c tv (NoReftBV b v)) (RTVar b v c tv))
-  => Bool
-  -> S.HashSet tv
-  -> (tv, RTypeBV b v c tv (NoReftBV b v), RTypeBV b v c tv r)
-  -> RTPropBV b v c tv r
-  -> RTPropBV b v c tv r
-subsFreeRef _ _ (α', τ', _) (RProp ss (RHole r))
-  = RProp (fmap (subt (α', τ')) <$> ss) (RHole r)
-subsFreeRef m s (α', τ', t')  (RProp ss t)
-  = RProp (fmap (subt (α', τ')) <$> ss) $ subsFree m s (α', τ', fmap top t') t
-
-
 --------------------------------------------------------------------------------
 -- | Type Substitutions --------------------------------------------------------
 --------------------------------------------------------------------------------
@@ -1148,15 +1258,18 @@ instance SubsTy RTyVar (RType RTyCon RTyVar NoReft) RTyVar where
     = v
 
 instance SubsTy RTyVar (RType RTyCon RTyVar NoReft) (RTVar Symbol Symbol RTyCon RTyVar) where
-  -- NV TODO: update kind
-  subt su rty = rty { ty_var_value = subt su $ ty_var_value rty }
+  subtWithSort sort su (RTVar tv info) = RTVar (subt su tv) $ case info of
+    RTVInfo{rtv_kind = k} -> info { rtv_kind = subtWithSort sort su k }
+    RTVNoInfo{}           -> info
 
 
 instance SubsTy BTyVar (RType c BTyVar NoReft) BTyVar where
   subt _ = id
 
-instance SubsTy BTyVar (RType c BTyVar NoReft) (RTVar Symbol Symbol c BTyVar) where
-  subt _ = id
+instance SubsTy BTyVar BSort (RTVar Symbol Symbol BTyCon BTyVar) where
+  subtWithSort sort su (RTVar tv info) = RTVar tv $ case info of
+    RTVInfo{rtv_kind = k} -> info { rtv_kind = subtWithSort sort su k }
+    RTVNoInfo{}           -> info
 
 instance SubsTy tv ty NoReft   where
   subt _ = id
@@ -1167,7 +1280,7 @@ instance SubsTy tv ty Symbol where
 
 
 instance (SubsTy tv ty Expr) => SubsTy tv ty Reft where
-  subt su (Reft (x, e)) = Reft (x, subt su e)
+  subtWithSort sort su (Reft (x, e)) = Reft (x, subtWithSort sort su e)
 
 instance SubsTy Symbol Symbol (BRType r) where
   subt (x,y) (RVar (BTV v) r)
@@ -1190,87 +1303,69 @@ instance SubsTy Symbol Symbol (RTProp BTyCon BTyVar r) where
 
 
 
-instance (SubsTy tv ty Sort) => SubsTy tv ty Expr where
-  subt su (ELam (x, s) e) = ELam (x, subt su s) $ subt su e
-  subt su (EApp e1 e2)    = EApp (subt su e1) (subt su e2)
-  subt su (ENeg e)        = ENeg (subt su e)
-  subt su (PNot e)        = PNot (subt su e)
-  subt su (EBin b e1 e2)  = EBin b (subt su e1) (subt su e2)
-  subt su (EIte e e1 e2)  = EIte (subt su e) (subt su e1) (subt su e2)
-  subt su (ECst e s)      = ECst (subt su e) (subt su s)
-  subt su (ETApp e s)     = ETApp (subt su e) (subt su s)
-  subt su (ETAbs e x)     = ETAbs (subt su e) x
-  subt su (PAnd es)       = PAnd (subt su <$> es)
-  subt su (POr  es)       = POr  (subt su <$> es)
-  subt su (PImp e1 e2)    = PImp (subt su e1) (subt su e2)
-  subt su (PIff e1 e2)    = PIff (subt su e1) (subt su e2)
-  subt su (PAtom b e1 e2) = PAtom b (subt su e1) (subt su e2)
-  subt su (PAll xes e)    = PAll (subt su <$> xes) (subt su e)
-  subt su (PExist xes e)  = PExist (subt su <$> xes) (subt su e)
-  subt _ e                = e
+instance (F.Symbolic tv, SubsTy tv ty Sort) => SubsTy tv ty (ExprBV Symbol v) where
+  subtWithSort sort su@(a, _) = substExprSort (symbol a) (subtWithSort sort su (FObj (symbol a)))
 
 instance (SubsTy tv ty a, SubsTy tv ty b) => SubsTy tv ty (a, b) where
-  subt su (x, y) = (subt su x, subt su y)
+  subtWithSort sort su (x, y) = (subtWithSort sort su x, subtWithSort sort su y)
 
 instance SubsTy BTyVar (RType BTyCon BTyVar NoReft) Sort where
-  subt (v, RVar α _) (FObj s)
-    | symbol v == s = FObj $ symbol α
-    | otherwise     = FObj s
-  subt _ s          = s
-
+  subtWithSort image (v, t) = substituteSort (symbol v) (fromMaybe (variableSort (symbol v) t) image)
 
 instance SubsTy Symbol RSort Sort where
-  subt (v, RVar α _) (FObj s)
-    | symbol v == s = FObj $ symbol {- rTyVarSymbol -} α
-    | otherwise     = FObj s
-  subt _ s          = s
+  subtWithSort image (v, t) = substituteSort v (fromMaybe (variableSort v t) image)
 
+-- Before elaboration only variable-to-variable substitutions have a known sort.
+variableSort :: Symbolic tv => Symbol -> RTypeBV b v c tv r -> Sort
+variableSort _ (RVar v _) = FObj (symbol {- rTyVarSymbol -} v)
+variableSort x _          = FObj x
 
 instance SubsTy RTyVar RSort Sort where
-  subt (v, sv) (FObj s)
-    | symbol v == s = typeSort mempty (toType True sv)
-    | otherwise     = FObj s
-  subt _ s          = s
+  subtWithSort image (v, t) = substituteSort (symbol v) (fromMaybe (typeSort mempty (toType True t)) image)
 
-instance (SubsTy tv ty ty) => SubsTy tv ty (PVarBV b v ty) where
-  subt su (PV n pvk xts) = PV n (subt su pvk) [(subt su t, x, y) | (t,x,y) <- xts]
+substituteSort :: Symbol -> Sort -> Sort -> Sort
+substituteSort a image = F.substSort (\x -> if x == a then image else FObj x)
+
+instance (SubsTy tv ty t, SubsTy tv ty (ExprBV b v)) => SubsTy tv ty (PVarBV b v t) where
+  subtWithSort sort su (PV n pvk xts) =
+    PV n (subtWithSort sort su pvk)
+         [(subtWithSort sort su t, x, subtWithSort sort su e) | (t, x, e) <- xts]
 
 instance SubsTy RTyVar RSort RTyCon where
-   subt z c = RTyCon tc ps' i
+   subtWithSort sort z c = RTyCon tc ps' i
      where
        tc   = rtc_tc c
-       ps'  = subt z <$> rTyConPVs c
+       ps'  = subtWithSort sort z <$> rTyConPVs c
        i    = rtc_info c
 
 instance SubsTy RTyVar RSort SpecType where
-  subt (α, τ) = subsTyVarMeet (α, τ, ofRSort τ)
+  subtWithSort sort (α, τ) = subsFree sort True S.empty (α, τ, ofRSort τ)
 
 instance SubsTy TyVar Type SpecType where
-  subt (α, τ) = subsTyVarMeet (RTV α, ofType τ, ofType τ)
+  subtWithSort sort (α, τ) = subsFree sort True S.empty (RTV α, ofType τ, ofType τ)
 
 instance SubsTy RTyVar RTyVar SpecType where
-  subt (α, a) = subt (α, RVar a NoReft :: RSort)
+  subtWithSort sort (α, a) = subtWithSort sort (α, RVar a NoReft :: RSort)
 
 
 instance SubsTy RTyVar RSort RSort where
-  subt (α, τ) = subsTyVarMeet (α, τ, ofRSort τ)
+  subtWithSort sort (α, τ) = subsFree sort True S.empty (α, τ, ofRSort τ)
 
-instance SubsTy tv RSort Predicate where
-  subt _ = id -- NV TODO
+instance SubsTy tv ty Expr => SubsTy tv ty Predicate where
+  subtWithSort sort su = subvPredicate (subtWithSort sort su)
 
-instance SubsTy tv ty Reft => SubsTy tv ty UReft where
-  subt su r = r {ur_reft = subt su $ ur_reft r}
+instance SubsTy tv ty Expr => SubsTy tv ty UReft where
+  subtWithSort sort su (MkUReft r p) = MkUReft (subtWithSort sort su r) (subtWithSort sort su p)
 
 -- Here the "String" is a Bare-TyCon. TODO: wrap in newtype
 instance SubsTy BTyVar BSort BTyCon where
   subt _ t = t
 
 instance SubsTy BTyVar BSort BSort where
-  subt (α, τ) = subsTyVarMeet (α, τ, ofRSort τ)
+  subtWithSort sort (α, τ) = subsFree sort True S.empty (α, τ, ofRSort τ)
 
 instance (SubsTy tv ty UReft, SubsTy tv ty (RType c tv NoReft)) => SubsTy tv ty (RTProp c tv UReft)  where
-  subt m (RProp ss (RHole p)) = RProp (fmap (subt m) <$> ss) $ RHole $ subt m p
-  subt m (RProp ss t) = RProp (fmap (subt m) <$> ss) $ fmap (subt m) t
+  subtWithSort sort su (RProp ss t) = RProp (fmap (subtWithSort sort su) <$> ss) $ fmap (subtWithSort sort su) t
 
 subvUReft     :: (UsedPVar -> UsedPVar) -> UReft -> UReft
 subvUReft f (MkUReft r p) = MkUReft r (subvPredicate f p)
@@ -1325,6 +1420,7 @@ ofType_ tx = go . expandTypeSynonyms
 
 ofLitType :: (IsReft r) => (TyCon -> [RType c tv r] -> [p] -> r -> RType c tv r) -> TyLit -> RType c tv r
 ofLitType rF (NumTyLit _)  = rF intTyCon [] [] trueReft
+ofLitType rF (CharTyLit _) = rF charTyCon [] [] trueReft
 ofLitType rF t@(StrTyLit _)
   | t == holeLit           = RHole trueReft
   | otherwise              = rF listTyCon [rF charTyCon [] [] trueReft] [] trueReft
@@ -1591,12 +1687,11 @@ typeSortForAll :: TCEmb TyCon -> Type -> Sort
 typeSortForAll tce τ  = F.notracepp ("typeSortForall " ++ showpp τ) $ genSort sbody
   where
     sbody             = typeSort tce tbody
-    genSort t         = foldl' (flip FAbs) (sortSubst su t) [i..n+i-1]
+    genSort t         = foldl' (flip FAbs) (sortSubst su t) indices
     (as, tbody)       = F.notracepp ("splitForallTys" ++ GM.showPpr τ) (splitForAllTyCoVars τ)
-    su                = M.fromList $ zip sas (FVar <$>  [i..])
+    su                = M.fromList $ zip sas (FVar <$> indices)
     sas               = symbol <$> as
-    n                 = length as
-    i                 = sortAbs sbody + 1
+    indices           = take (length as) (F.freshSortVars sbody)
 
 -- RJ: why not make this the Symbolic instance?
 tyConName :: TyCon -> Symbol

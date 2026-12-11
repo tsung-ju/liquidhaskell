@@ -42,6 +42,7 @@ import Language.Fixpoint.Misc (errorP, safeZip )
 import           Language.Fixpoint.Types.Visitor
 import qualified Language.Fixpoint.Types                       as F
 import qualified Language.Fixpoint.Types.Visitor               as F
+import qualified Language.Haskell.Liquid.Transforms.TypeToLogic.Constraint as TypeToLogic
 import           Language.Haskell.Liquid.Constraint.Fresh ( addKuts, freshTyType, trueTy )
 import           Language.Haskell.Liquid.Constraint.Init ( initEnv, initCGI )
 import           Language.Haskell.Liquid.Constraint.Env
@@ -69,10 +70,11 @@ import           Language.Haskell.Liquid.Bare.DataType (dataConMap, makeDataConC
 import           Language.Haskell.Liquid.Bare.Misc (simpleSymbolVar)
 import Language.Haskell.Liquid.UX.Config
     ( HasConfig(getConfig),
-      Config(typeclass, extensionality,
+      Config(typeToLogic, typeclass, extensionality,
              nopolyinfer, dependantCase, rankNTypes, warnOnTermHoles),
       patternFlag,
       higherOrderFlag, warnOnTermHoles )
+import qualified GHC.Builtin.Types as Ghc (anyTyCon)
 import qualified GHC.Data.Strict as Strict
 
 -- Note [Term holes]
@@ -408,14 +410,10 @@ consCB _ γ (NonRec x def)
   , Just d      <- dlookup (denv γ) w
   = do st       <- mapM (trueTy (typeclass (getConfig γ))) τ
        mapM_ addW (WfC γ <$> st)
-       let xts   = dmap (fmap (f st)) d
+       xts      <- traverse (traverse (\t -> TypeToLogic.instantiateTypes γ t (zip τ st))) d
        let  γ'   = γ { denv = dinsert (denv γ) x xts }
        t        <- trueTy (typeclass (getConfig γ)) (varType x)
        extender γ' (x, Assumed t)
-   where
-    f [t']    (RAllT α te _) = subsTyVarMeet' (ty_var_value α, t') te
-    f (t':ts) (RAllT α te _) = f ts $ subsTyVarMeet' (ty_var_value α, t') te
-    f _ _ = impossible Nothing "consCB on Dictionary: this should not happen"
 
 consCB _ γ (NonRec x e)
   = do to  <- varTemplate γ (x, Nothing)
@@ -495,17 +493,6 @@ killSubstReft = trans ks
   where
     ks (F.PKVar k _ _) = F.PKVar k mempty mempty
     ks p                = p
-
--- | Add a type variable → sort mapping to every PKVar in a SpecType.
--- Used during type application to record how type variables are instantiated,
--- so the solver can apply the correct sort substitution to qualifier solutions.
-addTyVarSubToKVars :: F.Symbol -> F.Sort -> SpecType -> SpecType
-addTyVarSubToKVars sym sort = mapReft (mapReftField (trans addSub))
-  where
-    addSub (F.PKVar k tsu su) =
-      let tsu' = M.map (F.applyCoercion sym sort) tsu
-       in F.PKVar k (M.insert sym sort tsu') su
-    addSub e                  = e
 
 defAnn :: Bool -> t -> Annot t
 defAnn True  = AnnRDf
@@ -603,20 +590,25 @@ cconsE' γ (Let b e) t
 
 cconsE' γ (Case e x _ cases) t
   = do γ' <- consCBLet γ (NonRec x e)
-       forM_ cases $ cconsCase γ' x t nonDefAlts
+       -- In case eq_sel d of co { DEFAULT -> ... }, the case binder
+       -- itself is the evidence. Only the alternatives may use it.
+       scoped <- TypeToLogic.enterCoreBinders γ' [x]
+       forM_ cases $ cconsCase scoped x t nonDefAlts
     where
        nonDefAlts = [a | Alt a _ _ <- cases, a /= DEFAULT]
        _msg = "cconsE' #nonDefAlts = " ++ show (length nonDefAlts)
 
 cconsE' γ (Lam α e) (RAllT α' t r) | isTyVar α
-  = do γ' <- updateEnvironment γ α
+  = do γ' <- TypeToLogic.enterTyVar γ α
        addForAllConstraint γ' α e (RAllT α' t r)
-       cconsE γ' e $ subsTyVarMeet' (ty_var_value α', rVar α) t
+       t' <- TypeToLogic.openTyVar γ' α' α t
+       cconsE γ' e t'
 
 cconsE' γ (Lam x e) (RFun y i ty t r)
   | not (isTyVar x)
   = do γ' <- γ += ("cconsE", x', ty)
-       cconsE γ' e t'
+       env <- TypeToLogic.enterCoreBinders γ' [x]
+       cconsE env e t'
        addFunctionConstraint γ x e (RFun x' i ty t' r')
        addIdA x (AnnDef ty)
   where
@@ -795,14 +787,15 @@ consE γ e'@(App _ _) =
         _ -> return ()
       return t
 consE γ (Lam α e) | isTyVar α
-  = do γ' <- updateEnvironment γ α
+  = do γ' <- TypeToLogic.enterTyVar γ α
        t' <- consE γ' e
-       return $ RAllT (makeRTVar $ rTyVar α) t' mempty
+       return $ RAllT (TypeToLogic.coreBinder γ α) t' mempty
 
 consE γ  e@(Lam x e1)
   = do tx      <- freshTyType (typeclass (getConfig γ)) LamE (Var x) τx
        γ'      <- γ += ("consE", F.symbol x, tx)
-       t1      <- consE γ' e1
+       env     <- TypeToLogic.enterCoreBinders γ' [x]
+       t1      <- consE env e1
        addIdA x $ AnnDef tx
        addW     $ WfC γ tx
        tce     <- gets tyConEmbed
@@ -878,14 +871,13 @@ consEApp γ e'@(App e a@(Type τ))
                          else trueTy (typeclass (getConfig γ)) τ
        addW          $ WfC γ t
        t'           <- refreshVV t
-       tt0          <- instantiatePreds γ e' (subsTyVarMeet' (ty_var_value α, t') te)
-       let tyVarSym  = F.symbol (ty_var_value α)
-           tyVarSort = typeSort (emb γ) (Ghc.expandTypeSynonyms τ)
-           tt0'      = addTyVarSubToKVars tyVarSym tyVarSort tt0
-           tt        = makeSingleton γ (simplify e') $ subsTyReft γ (ty_var_value α) τ tt0'
+       body         <- TypeToLogic.instantiateForall γ α τ t' te
+       tt0          <- instantiatePreds γ e' body
+       let tt        = makeSingleton γ (simplify e') tt0
        return $ case rTVarToBind α of
-         Just (x, _) -> maybe (checkUnbound γ e' x tt a) (F.subst1 tt . (x,)) (argType τ)
-         Nothing     -> tt
+         Just (x, _) | not (typeToLogic (getConfig γ))
+           -> maybe (checkUnbound γ e' x tt a) (F.subst1 tt . (x,)) (argType τ)
+         _ -> tt
   where
     isPos α = not (extensionality (getConfig γ)) || rtv_is_pol (ty_var_info α)
 
@@ -917,13 +909,6 @@ caseKVKind ::[Alt Var] -> KVKind
 caseKVKind [Alt (DataAlt _) _ (Var _)] = ProjectE
 caseKVKind cs                          = CaseE (length cs)
 
-updateEnvironment :: CGEnv  -> TyVar -> CG CGEnv
-updateEnvironment γ a
-  | isValKind (tyVarKind a)
-  = γ += ("varType", F.symbol $ varName a, kindToRType $ tyVarKind a)
-  | otherwise
-  = return γ
-
 getExprFun :: CGEnv -> CoreExpr -> Var
 getExprFun γ e          = go e
   where
@@ -941,21 +926,6 @@ getExprDict γ           =  go
     go (App a (Type _)) = go a
     go (Let _ e)        = go e
     go _                = Nothing
-
---------------------------------------------------------------------------------
--- | With GADTs and reflection, refinements can contain type variables,
---   as 'coercions' (see ucsd-progsys/#1424). At application sites, we
---   must also substitute those from the refinements (not just the types).
---      https://github.com/ucsd-progsys/liquidhaskell/issues/1424
---
---   see: tests/ple/{pos,neg}/T1424.hs
---
---------------------------------------------------------------------------------
-
-subsTyReft :: CGEnv -> RTyVar -> Type -> SpecType -> SpecType
-subsTyReft γ a t = mapExprReft (\_ -> F.applyCoSub coSub)
-  where
-    coSub        = M.fromList [(F.symbol a, typeSort (emb γ) t)]
 
 --------------------------------------------------------------------------------
 -- | Type Synthesis for Special @Pattern@s -------------------------------------
@@ -1040,9 +1010,9 @@ castTy γ t e co
       targs <- newTypeArgs γ tc e
       msp <- lookupNewType tc
       case msp of
-        Just sp -> return (instantiateNewType sp (fst targs))
+        Just sp -> instantiateNewType γ (exprType e) sp (fst targs)
         Nothing -> do
-          mft <- newTypeFieldType γ tc targs
+          mft <- newTypeFieldType γ tc (exprType e) targs
           case mft of
             Just ft -> castTyFrom γ ft t e
             Nothing -> castTy' γ t e
@@ -1054,7 +1024,7 @@ castTy γ t e co
       -- check the representation @e@ against the declared field invariant.
       mtc <- lookupNewType tc
       let targs = maybe [] (map ofType . snd) (Ghc.splitTyConApp_maybe t)
-      forM_ mtc $ cconsE γ e . (`instantiateNewType` targs)
+      forM_ mtc $ \sp -> instantiateNewType γ t sp targs >>= cconsE γ e
       -- A newtype wrap is, logically, the constructor applied to @e@. Whenever
       -- possible we type it as that constructor application ('castTyNewtypeWrap')
       -- the same as in the @data@ case.
@@ -1148,12 +1118,13 @@ newTypeArgs γ tc e = do
 -- | The type of the field of the newtype @tc@ at the given type arguments,
 -- taken from the type of its data constructor, as 'unfoldR' does for a @case@
 -- on a @data@ type.
-newTypeFieldType :: CGEnv -> Ghc.TyCon -> ([SpecType], [SpecProp]) -> CG (Maybe SpecType)
-newTypeFieldType γ tc (ts, rs)
+newTypeFieldType :: CGEnv -> Ghc.TyCon -> Type -> ([SpecType], [SpecProp]) -> CG (Maybe SpecType)
+newTypeFieldType γ tc scrut (ts, rs)
   | Just dc <- Ghc.tyConSingleDataCon_maybe tc
   = do
       tdc <- γ ??= Ghc.dataConWorkId dc >>= refreshVV
-      return $ case safeBkArrow (defaultPvs (instantiateDataCon tdc ts rs)) of
+      tbody <- instantiateDataCon γ scrut tdc ts rs
+      return $ case safeBkArrow (defaultPvs tbody) of
         ((_, _, [ft], _), _) -> Just ft
         _                    -> Nothing
   | otherwise
@@ -1162,10 +1133,10 @@ newTypeFieldType γ tc (ts, rs)
 -- | The type in a @{-@ newtype @-}@ spec is quantified over the type
 -- parameters of the newtype ('Language.Haskell.Liquid.Bare.makeNewType').
 -- This instantiates it at the given type arguments.
-instantiateNewType :: SpecType -> [SpecType] -> SpecType
-instantiateNewType t ts
-  | length ts <= length αs = instantiateTys t ts
-  | otherwise              = t
+instantiateNewType :: CGEnv -> Type -> SpecType -> [SpecType] -> CG SpecType
+instantiateNewType γ scrut t ts
+  | length ts <= length αs = TypeToLogic.instantiateConstructor γ scrut t ts
+  | otherwise              = return t
   where
     (αs, _, _) = bkUniv t
 
@@ -1309,7 +1280,8 @@ caseEnv γ x _   (DataAlt c) ys pIs = do
   xt0             <- checkTyCon ("checkTycon cconsCase", x) γ <$> γ ??= x
   let rt           = shiftVV xt0 x'
   tdc             <- γ ??= dataConWorkId c >>= refreshVV
-  let (rtd,yts',_) = unfoldR tdc rt ys
+  scoped          <- TypeToLogic.enterCoreBinders γ ys
+  (rtd,yts')      <- unfoldR scoped (varType x) tdc rt ys
   yts             <- projectTypes (typeclass (getConfig γ))  pIs yts'
   let ys''         = F.symbol <$> filter (not . if allowTC then GM.isEmbeddedDictVar else GM.isEvVar) ys
   let r1           = dataConReft   c   ys''
@@ -1318,7 +1290,7 @@ caseEnv γ x _   (DataAlt c) ys pIs = do
   let cbs          = safeZip "cconsCase" (x':ys')
                          (map (`F.subst1` (selfSymbol, F.EVar x'))
                          (xt0 : yts))
-  cγ'  <- addBinders γ   x' cbs
+  cγ'  <- addBinders scoped x' cbs
   when allowDC $
     addRewritesForNextBinding $ getCaseRewrites γ $ xt0 `meet` rtd
   addBinders cγ' x' [(x', substSelf <$> xt)]
@@ -1365,33 +1337,30 @@ altReft γ acs DEFAULT    = mconcat ([notLiteralReft l | LitAlt l <- acs] ++ [no
     notDataConReft d = F.Reft (F.vv_, F.PNot (F.EApp (F.EVar $ makeDataConChecker d) (F.EVar F.vv_)))
 altReft _ _ _            = panic Nothing "Constraint : altReft"
 
-unfoldR :: SpecType -> SpecType -> [Var] -> (SpecType, [SpecType], SpecType)
-unfoldR td (RApp _ ts rs _) ys = (t3, tvys ++ yts, ignoreOblig rt)
+unfoldR :: CGEnv -> Type -> SpecType -> SpecType -> [Var] -> CG (SpecType, [SpecType])
+unfoldR γ scrut td (RApp _ ts rs _) ys = do
+  tbody  <- instantiateDataCon γ scrut td ts rs
+  tbody' <- TypeToLogic.instantiateTypes γ tbody (zip (mkTyVarTy <$> αs) tvs')
+  let ((ys0,_,yts',_), rt) = safeBkArrow (F.notracepp msg $ defaultPvs tbody')
+      msg                  = "INST-TY: " ++ F.showpp (td, ts, tbody, ys, tvs')
+      sus                  = F.mkSubst <$> L.inits [(x, F.EVar y) | (x, y) <- zip ys0 ys']
+      yts                  = zipWith F.subst sus yts'
+  return (F.subst (last sus) rt, tvys ++ yts)
   where
-        tbody                = instantiateDataCon td ts rs
-        ((ys0,_,yts',_), rt) = safeBkArrow (F.notracepp msg $ defaultPvs $ instantiateTys tbody tvs')
-        msg                  = "INST-TY: " ++ F.showpp (td, ts, tbody, ys, tvs')
-        yts''                = zipWith F.subst sus (yts'++[rt])
-        (t3,yts)             = (last yts'', init yts'')
-        sus                  = F.mkSubst <$> L.inits [(x, F.EVar y) | (x, y) <- zip ys0 ys']
-        (αs, ys')            = fmap F.symbol <$> L.partition isTyVar ys
-        tvs' :: [SpecType]
-        tvs'                 = rVar <$> αs
-        tvys                 = ofType . varType <$> αs
+    (αs, ys') = fmap F.symbol <$> L.partition isTyVar ys
+    tvs' :: [SpecType]
+    tvs'      = rVar <$> αs
+    tvys      = ofType . varType <$> αs
 
-unfoldR _  _                _  = panic Nothing "Constraint.hs : unfoldR"
+unfoldR _ _ _ _ _ = panic Nothing "Constraint.hs : unfoldR"
 
 -- | The type of a data constructor at the type and predicate arguments of a
 -- value of its type, as used for a @case@ alternative ('unfoldR') or a
 -- @newtype@ unwrap ('newTypeFieldType').
-instantiateDataCon :: SpecType -> [SpecType] -> [SpecProp] -> SpecType
-instantiateDataCon td ts rs = instantiatePvs (instantiateTys td ts) (reverse rs)
-
-instantiateTys :: SpecType -> [SpecType] -> SpecType
-instantiateTys = L.foldl' go
-  where
-    go (RAllT α tbody _) t = subsTyVarMeet' (ty_var_value α, t) tbody
-    go _ _                 = panic Nothing "Constraint.instantiateTy"
+instantiateDataCon :: CGEnv -> Type -> SpecType -> [SpecType] -> [SpecProp] -> CG SpecType
+instantiateDataCon γ scrut td ts rs = do
+  td' <- TypeToLogic.instantiateConstructor γ scrut td ts
+  return $ instantiatePvs td' (reverse rs)
 
 instantiatePvs :: SpecType -> [SpecProp] -> SpecType
 instantiatePvs           = L.foldl' go
@@ -1459,7 +1428,9 @@ argType (LitTy (NumTyLit i)) = mkI i
 argType (LitTy (StrTyLit s)) = Just $ mkS $ bytesFS s
 argType (TyVarTy x)          = Just $ F.EVar $ F.symbol $ varName x
 argType t
-  | F.symbol (GM.showPpr t) == anyTypeSymbol
+  | Just (tc, ts) <- Ghc.splitTyConApp_maybe t
+  , tc == Ghc.anyTyCon
+  , length ts == Ghc.tyConArity tc
                              = Just $ F.EVar anyTypeSymbol
 argType _                    = Nothing
 

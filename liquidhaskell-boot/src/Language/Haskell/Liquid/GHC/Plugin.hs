@@ -18,6 +18,7 @@ module Language.Haskell.Liquid.GHC.Plugin (
 import qualified Liquid.GHC.API         as O
 import           Liquid.GHC.API         as GHC hiding (Type)
 import           GHC.Data.FastString    (LexicalFastString (..))
+import           GHC.Tc.Instance.Family (tcGetFamInstEnvs)
 import           GHC.Types.Name         (setNameLoc)
 import qualified Text.PrettyPrint.HughesPJ               as PJ
 import qualified Language.Fixpoint.Types                 as F
@@ -296,27 +297,40 @@ typecheckHook' :: Config -> ModSummary -> TcGblEnv -> [SpecComment] -> TcM (Mayb
 typecheckHook' cfg ms tcGblEnv specComments = do
   debugLog $ "We are in module: " <> show (toStableModule thisModule)
 
-  case parseSpecComments (coerce specComments) of
-    Left errors -> do
-      LH.filterReportErrors thisFile (getFilters cfg) Full errors
-      pure Nothing
-    Right specs ->
-      liquidCheckModule cfg ms tcGblEnv specs
+  -- A LIQUID pragma can follow the declaration it affects. Recognise
+  -- both grammars first, then resolve ambiguous uses of "family" with
+  -- the same module configuration that the checker will use.
+  case parseSpecCommentsWith cfg{typeToLogic = True} comments of
+    Left errors
+      | typeToLogic cfg -> report errors
+      | otherwise       -> either report check (parseSpecComments comments)
+    Right specs -> check specs
   where
+    comments = coerce specComments
     thisModule = ms_mod ms
     thisFile = LH.modSummaryHsFile ms
 
+    report errors = do
+      LH.filterReportErrors thisFile (getFilters cfg) Full errors
+      pure Nothing
+
+    check specs = withPragmas cfg [s | Pragma s <- specs] $ \moduleCfg ->
+      let run = liquidCheckModule moduleCfg ms tcGblEnv
+      in if not (typeToLogic moduleCfg) && any isFamily specs
+           then either report run (parseSpecComments comments)
+           else run specs
+
+    isFamily Family{} = True
+    isFamily _        = False
+
 liquidCheckModule :: Config -> ModSummary -> TcGblEnv -> [BPspec] -> TcM (Maybe TcGblEnv)
-liquidCheckModule cfg0 ms tcg specs = do
-  withPragmas cfg0 pragmas $ \cfg -> do
-    pipelineData <- do
-      env <- getTopEnv
-      session <- Session <$> liftIO (newIORef env)
-      liftIO $ flip reflectGhc session $ mkPipelineData ms tcg specs
-    liquidLib <- setGblEnv tcg $ liquidHaskellCheckWithConfig cfg pipelineData ms
-    traverse (serialiseSpec tcg) liquidLib
-  where
-    pragmas = [ s | Pragma s <- specs ]
+liquidCheckModule cfg ms tcg specs = do
+  pipelineData <- do
+    env <- getTopEnv
+    session <- Session <$> liftIO (newIORef env)
+    liftIO $ flip reflectGhc session $ mkPipelineData ms tcg specs
+  liquidLib <- setGblEnv tcg $ liquidHaskellCheckWithConfig cfg pipelineData ms
+  traverse (serialiseSpec tcg) liquidLib
 
 mkPipelineData :: (GhcMonad m) => ModSummary -> TcGblEnv -> [BPspec] -> m PipelineData
 mkPipelineData ms tcg0 specs = do
@@ -530,6 +544,7 @@ processModule LiquidHaskellContext{..} = do
     let preNormalizedCore = preNormalizeCore moduleCfg modGuts0
         modGuts = modGuts0 { mg_binds = preNormalizedCore }
         file = LH.modSummaryHsFile lhModuleSummary
+    famEnvs <- tcGetFamInstEnvs
     (targetSrc, refCoreCbs)  <- liftIO $
       makeTargetSrc
         moduleCfg
@@ -539,6 +554,7 @@ processModule LiquidHaskellContext{..} = do
         (tcg_rdr_env tcg)
         (LH.manualMethodSpans tcg)
         (LH.instanceSpans tcg)
+        famEnvs
     logger <- getLogger
 
     -- See https://github.com/ucsd-progsys/liquidhaskell/issues/1711
@@ -680,8 +696,9 @@ makeTargetSrc :: Config
               -> GlobalRdrEnv
               -> [GHC.SrcSpan]
               -> [GHC.SrcSpan]
+              -> FamInstEnvs
               -> IO (TargetSrc, [CoreBind])
-makeTargetSrc cfg file modGuts hscEnv rdrEnv methodSpans instanceSpans = do
+makeTargetSrc cfg file modGuts hscEnv rdrEnv methodSpans instanceSpans famEnvs = do
   when (dumpPreNormalizedCore cfg) $ do
     putStrLn "\n*************** Pre-normalized CoreBinds *****************\n"
     putStrLn $ unlines $ L.intersperse "" $ map (GHC.showPpr (GHC.hsc_dflags hscEnv)) (mg_binds modGuts)
@@ -725,6 +742,7 @@ makeTargetSrc cfg file modGuts hscEnv rdrEnv methodSpans instanceSpans = do
     , gsExports   = mgi_exports  mgiModGuts
     , gsTcs       = allTcs
     , gsCls       = mgi_cls_inst mgiModGuts
+    , giFamInstEnvs = famEnvs
     , gsFiTcs     = fiTcs
     , gsFiDcs     = fiDcs
     , gsPrimTcs   = GHC.primTyCons

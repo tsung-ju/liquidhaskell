@@ -76,6 +76,7 @@ import           Data.Coerce (coerce)
 import           Data.Hashable (Hashable)
 import qualified Data.HashSet as S
 import qualified Data.List as List
+import           Data.Maybe (fromMaybe)
 
 import qualified Language.Fixpoint.Types as F
 import           Language.Fixpoint.Types (ExprBV, Symbol)
@@ -314,8 +315,10 @@ instance ( F.Subable r
         deletev r (S.delete x $ F.syms t1 `S.union` F.syms t2)
         `S.union` F.syms r
       go (RAllT α t r)       =
-        let kindSyms = maybe S.empty (F.syms . snd) (rTVarToBind α)
-            deleteα = maybe id (S.delete . fst) (rTVarToBind α)
+        let kindSyms = case ty_var_info α of
+              RTVInfo{rtv_kind = k} -> F.syms k
+              RTVNoInfo{}           -> S.empty
+            deleteα = maybe id S.delete (rTVarName α)
          in
             deletev r (kindSyms `S.union` deleteα (F.syms t))
             `S.union` F.syms r
@@ -548,7 +551,8 @@ emapReftM bscp vf f = go
 
     go :: [b] -> RTypeBV b v1 c tv r1 -> m (RTypeBV b v2 c tv r2)
     go γ (RVar α r)        = RVar  α <$> f γ r
-    go γ (RAllT α t r)     = RAllT <$> emapRTVarM (emapReftM bscp vf (const pure) γ) (coerce α) <*> go (coerceBinder (ty_var_value α) : γ) t <*> f γ r
+    go γ (RAllT α t r)     = RAllT <$> emapRTVarM (emapReftM bscp vf (const pure) γ) (coerce α) <*> go (x:γ) t <*> f γ r
+      where x = fromMaybe (coerceBinder (ty_var_value α)) (rTVarName α)
     go γ (RAllP π t)       = RAllP <$> emapPVarVM vf (emapReftM bscp vf (const pure)) (coerce π) <*> go γ t
     go γ (RFun x i t t' r) = RFun  x i <$> go (x:γ) t <*> go (x:γ) t' <*> f (x:γ) r
     go γ (RApp c ts rs r)  =
@@ -733,13 +737,6 @@ foldReft' bsc g f
               (\_ γ -> γ)
               F.emptySEnv
 
-tyVarIsVal :: RTVar b v c tv -> Bool
-tyVarIsVal = rtvinfoIsVal . ty_var_info
-
-rtvinfoIsVal :: RTVInfo b v c tv -> Bool
-rtvinfoIsVal RTVNoInfo{} = False
-rtvinfoIsVal RTVInfo{..} = rtv_is_val
-
 efoldReft :: (IsReft r, TyConable c, F.Binder b, ReftBind r ~ b)
           => BScope
           -> (c  -> [RTypeBV b v c tv r] -> [(b, a)])
@@ -755,9 +752,7 @@ efoldReft bsc cb dty g f fp = go
   where
     -- folding over RType
     go γ z me@(RVar _ r)                = f γ (Just me) r z
-    go γ z me@(RAllT a t r)
-       | tyVarIsVal a                   = f γ (Just me) r (go (insertsSEnv γ (dty a)) z t)
-       | otherwise                      = f γ (Just me) r (go γ z t)
+    go γ z me@(RAllT a t r)             = f γ (Just me) r (go (insertsSEnv γ (dty a)) z t)
     go γ z (RAllP p t)                  = go (fp p γ) z t
     go γ z me@(RFun _ RFInfo{permitTC = permitTC} (RApp c ts _ _) t' r)
        | (if permitTC == Just True then isEmbeddedDict else isClass)

@@ -32,6 +32,7 @@ import           Control.Monad
 import           Control.Monad.Identity
 import           Control.Monad.State
 import           Data.Bifunctor (second)
+import           Data.Function (applyWhen)
 import           Data.Functor ((<&>))
 import qualified Control.Exception         as Ex
 import qualified Data.HashMap.Strict       as M
@@ -512,18 +513,19 @@ cookSpecTypeE env sigEnv name@(ModName _ _) x bt
   = fmap f . bareSpecType env $ bareExpandType rtEnv bt
   where
     f :: LocSpecType -> LocSpecType
-    f =   (if doplug || not allowTC then plugHoles allowTC sigEnv name x else id)
+    f =   applyWhen doplug (plugHoles cfg sigEnv name x)
         . fmap (RT.addTyConInfo embs tyi)
         . Bare.txRefSort tyi embs
         . checkExtraAbsRef embs tyi
-        . fmap txExpToBind -- What does this function DO
+        . fmap (txExpToBind cfg) -- What does this function DO
         . (specExpandType rtEnv . fmap (generalizeWith x))
-        . (if doplug || not allowTC then maybePlug allowTC sigEnv name x else id)
+        . applyWhen doplug (maybePlug cfg sigEnv name x)
 
-    allowTC = typeclass (getConfig env)
+    cfg    = getConfig env
     -- modT   = mname `S.member` wiredInMods
     doplug
-      | Bare.LqTV v <- x
+      | typeclass cfg
+      , Bare.LqTV v <- x
       , GM.isMethod v || GM.isSCSel v
       , not (isTarget name)
       = False
@@ -602,15 +604,15 @@ bareSpecType env bt =
     Left e  -> Left e
     Right t -> Right (F.atLoc bt t)
 
-maybePlug :: Bool -> Bare.SigEnv -> ModName -> Bare.PlugTV Ghc.Var -> LocSpecType -> LocSpecType
-maybePlug allowTC sigEnv name kx =
+maybePlug :: Config -> Bare.SigEnv -> ModName -> Bare.PlugTV Ghc.Var -> LocSpecType -> LocSpecType
+maybePlug cfg sigEnv name kx =
   case Bare.plugSrc kx of
     Nothing -> id
-    Just _  -> plugHoles allowTC sigEnv name kx
+    Just _  -> plugHoles cfg sigEnv name kx
 
-plugHoles :: Bool -> Bare.SigEnv -> ModName -> Bare.PlugTV Ghc.Var -> LocSpecType -> LocSpecType
-plugHoles allowTC sigEnv name =
-  Bare.makePluggedSig allowTC name embs tyi exports
+plugHoles :: Config -> Bare.SigEnv -> ModName -> Bare.PlugTV Ghc.Var -> LocSpecType -> LocSpecType
+plugHoles cfg sigEnv name =
+  Bare.makePluggedSig cfg name embs tyi exports
   where
     embs    = Bare.sigEmbs     sigEnv
     tyi     = Bare.sigTyRTyMap sigEnv
@@ -737,16 +739,18 @@ expandApp l re es
 -------------------------------------------------------------------------------
 -- | Replace Predicate Arguments With Existentials ----------------------------
 -------------------------------------------------------------------------------
-txExpToBind   :: SpecType -> SpecType
+txExpToBind   :: Config -> SpecType -> SpecType
 -------------------------------------------------------------------------------
-txExpToBind t =
-  evalState (expToBindT t) (ExSt 0 M.empty πs)
+txExpToBind cfg t =
+  evalState (expToBindT t) (ExSt 0 M.empty πs (rTVarLogicName cfg) [])
   where
     πs        = M.fromList [(pname p, p) | p <- ty_preds $ toRTypeRep t ]
 
 data ExSt = ExSt { fresh :: Int
                  , emap  :: M.HashMap F.Symbol (RSort, F.Expr)
                  , pmap  :: M.HashMap F.Symbol RPVar
+                 , tyVarLogicName :: SpecRTVar -> Maybe F.Symbol
+                 , boundTyVars    :: [F.Symbol]
                  }
 
 -- | TODO: Niki please write more documentation for this, maybe an example?
@@ -760,7 +764,10 @@ expToBindT (RFun x i t1 t2 r)
        t2' <- expToBindT t2
        expToBindRef r >>= addExists . RFun x i t1' t2'
 expToBindT (RAllT a t r)
-  = do t' <- expToBindT t
+  = do outer <- gets boundTyVars
+       modify $ \st -> st{boundTyVars = maybe outer (:outer) (tyVarLogicName st a)}
+       t' <- expToBindT t
+       modify $ \st -> st{boundTyVars = outer}
        expToBindRef r >>= addExists . RAllT a t'
 expToBindT (RAllP p t)
   = fmap (RAllP p) (expToBindT t)
@@ -820,14 +827,18 @@ expToBind p = do
 expToBindParg :: ((NoReft, F.Symbol, F.Expr), RSort) -> State ExSt (NoReft, F.Symbol, F.Expr)
 expToBindParg ((t, s, e), s') = fmap ((,,) t s) (expToBindExpr e s')
 
-expToBindExpr :: F.Expr ->  RSort -> State ExSt F.Expr
-expToBindExpr e@(EVar s) _
-  | Char.isLower $ F.headSym $ F.symbol s
-  = return e
-expToBindExpr e t
-  = do s <- freshSymbol
-       modify $ \st -> st{emap = M.insert s (t, e) (emap st)}
-       return $ EVar s
+-- Predicate arguments must remain variables after type application.
+-- For example, give p n a fresh argument x with x == n. Applying the
+-- function at @2 then changes the equality to x == 2 and leaves p x intact.
+expToBindExpr :: F.Expr -> RSort -> State ExSt F.Expr
+expToBindExpr e t = do
+  tyVars <- gets boundTyVars
+  case e of
+    EVar x | Char.isLower (F.headSym x), x `notElem` tyVars -> return e
+    _ -> do
+      s <- freshSymbol
+      modify $ \st -> st{emap = M.insert s (t, e) (emap st)}
+      return $ EVar s
 
 freshSymbol :: State ExSt F.Symbol
 freshSymbol

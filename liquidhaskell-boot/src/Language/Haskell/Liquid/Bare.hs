@@ -49,6 +49,7 @@ import           Language.Haskell.Liquid.Types.Types
 import           Language.Haskell.Liquid.Types.Visitors
 import           Language.Haskell.Liquid.WiredIn
 import qualified Language.Haskell.Liquid.Measure            as Ms
+import qualified Language.Haskell.Liquid.Transforms.TypeToLogic.Family as Family
 import qualified Language.Haskell.Liquid.Bare.Types         as Bare
 import qualified Language.Haskell.Liquid.Bare.Resolve       as Bare
 import qualified Language.Haskell.Liquid.Bare.DataType      as Bare
@@ -56,6 +57,7 @@ import           Language.Haskell.Liquid.Bare.Elaborate
 import qualified Language.Haskell.Liquid.Bare.Expand        as Bare
 import qualified Language.Haskell.Liquid.Bare.Measure       as Bare
 import qualified Language.Haskell.Liquid.Bare.Plugged       as Bare
+import qualified Language.Haskell.Liquid.Bare.Plugged.Foralls as Bare
 import qualified Language.Haskell.Liquid.Bare.Axiom         as Bare
 import qualified Language.Haskell.Liquid.Bare.ToBare        as Bare
 import qualified Language.Haskell.Liquid.Bare.Class         as Bare
@@ -252,7 +254,13 @@ makeGhcSpec0 stratNames cfg ghcTyLookupEnv tcg instEnvs lenv localVars src lmap 
   let (dg6, spcTerm) = withDiagnostics $ makeSpecTerm cfg     mySpec lenv env
   let sData    = makeSpecData  src env sigEnv measEnv checkedSig specs
   let finalLiftedSpec = makeLiftedSpec name src env refl sData checkedSig qual myRTE (lSpec0 <> lSpec1)
-  let diags    = mconcat [dg0, dg1, dg2, dg3, dg4, dg5, dg6]
+  let (dg7, families)
+        | not (typeToLogic cfg) = (mempty, emptyFamilyLogicMap)
+        | otherwise = withDiagnosticsOr emptyFamilyLogicMap $
+                        Family.compileFamilies (Bare.lookupGhcTyConLHName ghcTyLookupEnv)
+                          cfg (Bare.tcAdts tycEnv) (_giFamInstEnvs src)
+                          (concatMap (familyDirectives . snd) mspecs)
+  let diags    = mconcat [dg0, dg1, dg2, dg3, dg4, dg5, dg6, dg7]
 
   -- Dump reflections, if requested
   when (dumpOpaqueReflections cfg) . Ghc.liftIO $ do
@@ -272,12 +280,13 @@ makeGhcSpec0 stratNames cfg ghcTyLookupEnv tcg instEnvs lenv localVars src lmap 
     , _gsRefl   = refl
     , _gsData   = sData
     , _gsQual   = qual
-    , _gsName   = makeSpecName tycEnv measEnv dataConIds
+    , _gsName   = makeSpecName tycEnv measEnv dataConIds families
     , _gsVars   = spcVars
     , _gsTerm   = spcTerm
 
     , _gsLSpec  = finalLiftedSpec
-                { expSigs   =
+                { scopedTypeBinders = typeToLogic cfg
+                , expSigs   =
                     [ (lhNameToResolvedSymbol $ reflectGHCName thisModule $ Ghc.getName v, F.sr_sort $ Bare.varSortedReft embs v)
                     | v <- gsReflects refl
                     ]
@@ -305,6 +314,7 @@ makeGhcSpec0 stratNames cfg ghcTyLookupEnv tcg instEnvs lenv localVars src lmap 
                 , cmeasures  = mconcat $ map Ms.cmeasures $ map snd dependencySpecs ++ [bareSpec]
                 , embeds = Ms.embeds bareSpec
                 , privateReflects = mconcat $ map (privateReflects . snd) mspecs
+                , familyDirectives = Ms.familyDirectives bareSpec
                 , defines = Ms.defines bareSpec
                 , usedDataCons = usedDcs
                   -- Placing the @bareSpec@ at the end causes local aliases
@@ -1147,7 +1157,24 @@ checkDuplicateSigs xts = case Misc.uniqueByKey symXs  of
 makeAsmSigs :: Bare.Env -> Bare.SigEnv -> ModName -> [(ModName, Ms.BareSpec)] -> Bare.Lookup [(Ghc.Var, LocSpecType)]
 makeAsmSigs env sigEnv myName specs = do
   raSigs <- rawAsmSigs env myName specs
-  return [ (x, t) | (name, x, bt) <- raSigs, let t = Bare.cookSpecType env sigEnv name (Bare.LqTV x) bt ]
+  Mb.catMaybes <$> mapM importSig raSigs
+  where
+    cfg = getConfig env
+    scoped = S.fromList [m | (m, spec) <- specs, scopedTypeBinders spec]
+
+    -- Resolve the signature in its original scope before deciding whether
+    -- the client can use it. An assumption can still lack binder kinds.
+    importSig (name, x, bt)
+      | enabled == typeToLogic cfg || not (Bare.usesNonValueBinder (val t)) = pure (Just (x, t))
+      | not (isUsedExternalVar env x) = pure Nothing
+      | otherwise = Left [ErrOther (GM.fSrcSpan bt) (F.pprint (F.symbol x) <+> reason)]
+      where
+        enabled | name == myName = typeToLogic cfg
+                | otherwise      = S.member name scoped
+        provider = env { Bare.reCfg = cfg { typeToLogic = enabled } }
+        t = Bare.cookSpecType provider sigEnv name (Bare.LqTV x) bt
+        reason | enabled   = "requires --type-to-logic"
+               | otherwise = "would change scope with --type-to-logic"
 
 rawAsmSigs :: Bare.Env -> ModName -> [(ModName, Ms.BareSpec)] -> Bare.Lookup [(ModName, Ghc.Var, LocBareType)]
 rawAsmSigs env myName specs = do
@@ -1221,6 +1248,15 @@ takeBiggest :: (Ord b) => (a -> b) -> [a] -> Maybe a
 takeBiggest _ []  = Nothing
 takeBiggest f xs  = Just $ L.maximumBy (compare `on` f) xs
 
+isUsedExternalVar :: Bare.Env -> Ghc.Var -> Bool
+isUsedExternalVar env v = case Ghc.idDetails v of
+  Ghc.DataConWrapId dc ->
+    Ghc.getName v `Ghc.elemNameSet` Bare.reUsedExternals env
+     ||
+    Ghc.getName (Ghc.dataConWorkId dc) `Ghc.elemNameSet` Bare.reUsedExternals env
+  _ ->
+    Ghc.getName v `Ghc.elemNameSet` Bare.reUsedExternals env
+
 allAsmSigs :: Bare.Env -> ModName -> [(ModName, Ms.BareSpec)] ->
               Bare.Lookup [(Ghc.Var, [(Bool, ModName, LocBareType)])]
 allAsmSigs env myName specs = do
@@ -1236,20 +1272,11 @@ allAsmSigs env myName specs = do
       -- constraints should account instead for what logic functions are used in
       -- the constraints, which should be easier to do when precise renaming has
       -- been implemented for expressions and reflected functions.
-    , isUsedExternalVar v ||
+    , isUsedExternalVar env v ||
       isInScope v ||
       isNonTopLevelVar v -- Keep assumptions about non-top-level bindings
     ]
   where
-    isUsedExternalVar :: Ghc.Var -> Bool
-    isUsedExternalVar v = case Ghc.idDetails v of
-      Ghc.DataConWrapId dc ->
-        Ghc.getName v `Ghc.elemNameSet` Bare.reUsedExternals env
-         ||
-        Ghc.getName (Ghc.dataConWorkId dc) `Ghc.elemNameSet` Bare.reUsedExternals env
-      _ ->
-        Ghc.getName v `Ghc.elemNameSet` Bare.reUsedExternals env
-
     isInScope :: Ghc.Var -> Bool
     isInScope v0 =
       let inScope v = not $ null $
@@ -1375,7 +1402,7 @@ makeSpecData src env sigEnv measEnv sig specs = SpData
   { gsCtors      = F.notracepp "GS-CTORS"
                    [ (x, if allowTC then t else tt)
                        | (x, t) <- Bare.meDataCons measEnv
-                       , let tt  = Bare.plugHoles (typeclass $ getConfig env) sigEnv name (Bare.LqTV x) t
+                       , let tt  = Bare.plugHoles (getConfig env) sigEnv name (Bare.LqTV x) t
                    ]
   , gsMeas       = [ (F.symbol x, uRType <$> t) | (x, t) <- measVars ]
   , gsMeasures   = ms1 ++ ms2
@@ -1477,13 +1504,14 @@ mkReft _ _ _ _
 
 -- REBARE: formerly, makeGhcSpec3
 -------------------------------------------------------------------------------------------
-makeSpecName :: Bare.TycEnv -> Bare.MeasEnv -> [Ghc.Id] -> GhcSpecNames
+makeSpecName :: Bare.TycEnv -> Bare.MeasEnv -> [Ghc.Id] -> FamilyLogicMap -> GhcSpecNames
 -------------------------------------------------------------------------------------------
-makeSpecName tycEnv measEnv dataConIds = SpNames
+makeSpecName tycEnv measEnv dataConIds families = SpNames
   { gsDconsP   = [ F.atLoc dc (dcpCon dc) | dc <- datacons ++ cls ]
   , gsTconsP   = tycons
   -- , gsLits = mempty                                              -- TODO-REBARE, redundant with gsMeas
   , gsTcEmbeds = Bare.tcEmbs     tycEnv
+  , gsFamilies = families
   , gsADTs     = Bare.tcAdts     tycEnv
   , gsTyconEnv = Bare.tcTyConMap tycEnv
   , gsDataConIds = dataConIds
@@ -1524,7 +1552,7 @@ makeTycEnv0 cfg myName env embs mySpec iSpecs = (diag0 <> diag1 <> diag2, dataco
     -- tycons        = F.tracepp "TYCONS" $ Misc.replaceWith tcpCon tcs wiredTyCons
     -- datacons      =  Bare.makePluggedDataCons embs tyi (Misc.replaceWith (dcpCon . val) (F.tracepp "DATACONS" $ concat dcs) wiredDataCons)
     tycons        = tcs ++ wiredTyCons
-    datacons      = Bare.makePluggedDataCon (typeclass cfg) embs tyi <$> (concat dcs ++ wiredDataCons)
+    datacons      = Bare.makePluggedDataCon cfg embs tyi <$> (concat dcs ++ wiredDataCons)
     tds           = [(name, tcpCon tcp, dd) | (name, tcp, Just dd) <- tcDds]
     (diag1, adts) = Bare.makeDataDecls embs myName tds       datacons
     -- Only the data constructors declared in this module are checked, the
@@ -1633,7 +1661,7 @@ addOpaqueReflMeas :: Config -> Bare.TycEnv -> Bare.Env -> Ms.BareSpec -> Bare.Me
 ----------------------- --------------------------------------------------------------------
 addOpaqueReflMeas cfg tycEnv env spec measEnv specs eqs = do
   dcs   <- snd <$> Bare.makeConTypes'' env name spec dataDecls []
-  let datacons      = Bare.makePluggedDataCon (typeclass cfg) embs tyi <$> concat dcs
+  let datacons      = Bare.makePluggedDataCon cfg embs tyi <$> concat dcs
   let dcSelectors   = concatMap (Bare.makeMeasureSelectors cfg dm) datacons
   -- Rest of the code is the same idea as for makeMeasEnv, only we just care on how to get
   -- `meSyms` (no class, data constructor or other stuff here).
@@ -1764,5 +1792,8 @@ normalizeBareAlias env sigEnv name a = fixRTA a
 
 
 withDiagnostics :: (Monoid a) => Bare.Lookup a -> (Diagnostics, a)
-withDiagnostics (Left es) = (mkDiagnostics [] es, mempty)
-withDiagnostics (Right v) = (emptyDiagnostics, v)
+withDiagnostics = withDiagnosticsOr mempty
+
+withDiagnosticsOr :: a -> Bare.Lookup a -> (Diagnostics, a)
+withDiagnosticsOr fallback (Left es) = (mkDiagnostics [] es, fallback)
+withDiagnosticsOr _        (Right v) = (emptyDiagnostics, v)

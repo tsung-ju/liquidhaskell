@@ -88,6 +88,9 @@ library
                       Language.Haskell.Liquid.Transforms.Rewrite
                       Language.Haskell.Liquid.Transforms.Simplify
                       Language.Haskell.Liquid.Transforms.InlineAux
+                      Language.Haskell.Liquid.Transforms.TypeToLogic
+                      Language.Haskell.Liquid.Transforms.TypeToLogic.Encode
+                      Language.Haskell.Liquid.Transforms.TypeToLogic.Representation
                       Language.Haskell.Liquid.Types.Bounds
                       Language.Haskell.Liquid.Types.DataDecl
                       Language.Haskell.Liquid.Types.Dictionaries
@@ -125,11 +128,16 @@ library
                       Language.Haskell.Liquid.GHC.Plugin.Iface
                       Language.Haskell.Liquid.GHC.Plugin.SpecFinder
                       Language.Haskell.Liquid.GHC.Plugin.Types
+                      Language.Haskell.Liquid.Bare.Plugged.Foralls
                       Language.Haskell.Liquid.RefCore.CoreToLH
                       Language.Haskell.Liquid.RefCore.Misc
                       Language.Haskell.Liquid.RefCore.Parse
                       Language.Haskell.Liquid.RefCore.Simplify
                       Language.Haskell.Liquid.RefCore.SpecToLH
+                      Language.Haskell.Liquid.Transforms.TypeToLogic.Constraint
+                      Language.Haskell.Liquid.Transforms.TypeToLogic.Family
+                      Language.Haskell.Liquid.Transforms.TypeToLogic.Family.Builtin
+                      Language.Haskell.Liquid.Transforms.TypeToLogic.Family.Match
   hs-source-dirs:     src src-ghc src-ghc-9.10
 
   build-depends:      base                 >= 4.11.1.0 && < 5

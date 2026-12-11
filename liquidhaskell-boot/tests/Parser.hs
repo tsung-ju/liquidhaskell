@@ -22,7 +22,8 @@ import           Data.Generics.Schemes
 import           Language.Fixpoint.Types.Spans
 import qualified Language.Haskell.Liquid.Parse           as LH
 import qualified Language.Fixpoint.Types                 as F
-import           Language.Haskell.Liquid.UX.CmdLine      (shellWords)
+import           Language.Haskell.Liquid.UX.CmdLine      (defConfig, shellWords)
+import           Language.Haskell.Liquid.UX.Config       (Config(typeToLogic))
 
 import           Text.Megaparsec.Error
 import           Text.Megaparsec.Pos
@@ -92,6 +93,22 @@ testSpecP =
     , testCase "reflect" $
        parseSingleSpec "reflect map" @?==
             "reflect map"
+
+    , testCase "reflect an imported type family" $
+       parseFamilySpec "reflect family Provider.Closed" @?== "reflect family Provider.Closed"
+
+    , testCase "reflect a term called family" $
+       parseSingleSpec "reflect family" @?== "reflect family"
+
+    , testCase "define a guarded type family" $
+       parseFamilySpec "define family F x = x when x >= 0" @?==
+            "define family F x = x when x >= 0"
+
+    , testCase "define a term called family" $
+       parseSingleSpec "define family x = x" @?== "define family [x] = x"
+
+    , testCase "define a term called family with an uppercase argument" $
+       parseSingleSpec "define family X = X" @?== "define family [X] = X"
 
     , testCase "measure HMeas" $
        parseSingleSpec "measure isAbs" @?==
@@ -583,6 +600,12 @@ parseSingleSpec src =
   case LH.singleSpecP (initialPos "<test>") src of
     Left err  -> errorBundlePretty err
     Right res -> F.showpp res -- show (dummyLocs res)
+
+parseFamilySpec :: String -> String
+parseFamilySpec src =
+  case LH.parseSpecCommentsWith defConfig{typeToLogic = True} [(initialPos "<test>", src)] of
+    Right [spec@LH.Family{}] -> F.showpp spec
+    _ -> error "expected a type family directive"
 
 gadtSpec :: String
 gadtSpec = unlines

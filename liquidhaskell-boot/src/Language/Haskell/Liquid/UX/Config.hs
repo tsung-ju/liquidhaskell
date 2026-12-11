@@ -42,6 +42,7 @@ data Config = Config
   , noCheckUnknown           :: Bool       -- ^ whether to complain about specifications for unexported and unused values
   , notermination            :: Bool       -- ^ disable termination check
   , nopositivity             :: Bool       -- ^ disable positivity check
+  , typeToLogic              :: Bool       -- ^ Allow refinements to refer to types and enable type family reflection
   , rankNTypes               :: Bool       -- ^ Adds precise reasoning on presence of rankNTypes
   , noclasscheck             :: Bool       -- ^ disable checking class instances
   -- , structuralTerm        :: Bool       -- ^ use structural termination checker

@@ -134,9 +134,17 @@ pprintMany xs = vcat [ F.pprint x $+$ text " " | x <- xs ]
 
 solveCs :: Config -> FilePath -> CGInfo -> TargetInfo -> Maybe [String] -> IO (Output Doc, AnnInfo SpecType)
 solveCs cfg tgt cgi info names = do
-  finfo            <- cgInfoFInfo info cgi
   let fcfg          = fixConfig tgt cfg
-  F.Result {resStatus=r0, resSolution=solCuts, resNonCutsSolution=solNonCuts} <- solve fcfg finfo
+  let (initial, strengthened) = solverQueries info cgi
+  answer           <- solve fcfg initial
+  -- KVars can be shared across constraints. Retry the whole query so the
+  -- strengthened constraints can infer a fresh, consistent solution.
+  (finfo, F.Result {resStatus=r0, resSolution=solCuts, resNonCutsSolution=solNonCuts}) <-
+    case (F.resStatus answer, strengthened) of
+      (F.Unsafe{}, Just query) -> do
+        answer' <- solve fcfg query
+        return (query, answer')
+      _ -> return (initial, answer)
   let sol           = HashMap.union (HashMap.map F.Delayed solCuts) solNonCuts
   let failBs        = gsFail $ gsTerm $ giSpec info
   let (r,rf)        = splitFails (S.map val failBs) r0
